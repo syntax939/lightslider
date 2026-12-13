@@ -1,0 +1,1628 @@
+/* MERGED FILE: 8 file(s)
+ * Bawat file ay nasa pagitan ng "START FILE" at "END FILE" markers.
+ * Files:
+ *  1. Logger.js
+ *  2. Newbuilder.html
+ *  3. Newbuilder.js
+ *  4. NewbuilderUI.js
+ *  5. Pre.js
+ *  6. Signal.js
+ *  7. Sleep.js
+ *  8. System.js
+ */
+
+// ============================================================
+// START FILE [1/8]: Logger.js
+// ============================================================
+<!-- START FILE: Js/Logger.js -->
+<!-- PATH: C:\xampp\htdocs\djtech\newbuilder\Js\Logger.js -->
+<!-- FILENAME LOCK: Js/Logger.js lang. Replace lang, huwag palitan. -->
+<!-- FINAL NOTE (basahin ng 2nd AI nang hindi na kailangan buksan ibang files): -->
+<!-- ANO GINAGAWA NG FILE NA TO: -->
+<!--   Log lang. Sya lang pwedeng mag-save ng log. Walang ibang Js file pwedeng mag-save. -->
+<!--   Ngayon, display lang yung HUNT log — pag refresh, burado. Walang record kung nagamit na yung strategy. -->
+<!--   Kaya kailangan ng Logger: pag nagamit na yung strategy, may record — strategy hash, hunt run, per-trade. -->
+<!--   Para malaman kung nagamit na yung strategy — hindi sya gumagawa ng strategy. -->
+<!-- ANO BINABASA NYA: -->
+<!--   Strategy object lang (pinapasa ng tumatawag, hindi nya binubuksan yung Strategy file mismo). -->
+<!--   Hunt result object lang (pinapasa ng tumatawag — PASSING, CLOSEST, NetR, PF, combos). -->
+<!--   Trade object lang (pinapasa ng tumatawag — coin, period, entry/exit, direction, sl/tp/trail, netR). -->
+<!--   Determinism hash lang (pinapasa ng tumatawag — para sa logHuntRun, hindi nya kinocompute). -->
+<!-- ANO HINDI NYA GINAGALAW: -->
+<!--   Hindi nya binabago Hunt.js, Pre.js, Newbuilder.js, Strategy.json, Index.html, Config.js, Debug.js. -->
+<!--   Walang compute ng ATR. Walang compute ng breakout. Walang baguhin sa Hunt/Pre. Log lang. -->
+<!--   Walang fixed amount / fixed strategy numbers dito — column names lang, hindi values. -->
+<!--   Walang Live.html, Merger, Updater, Fixer dito. List lang yung mga yun sa Index, hindi gagawin ngayon. -->
+<!--   Walang PHP/logger.php dito — Logger.js lang. Yung PHP, next file pa. Pag wala pa yung PHP, HAYAAAN MUNA, hindi FAIL. -->
+<!-- SYSTEM yung binubuo, hindi FINAL PASS. HUNT pa rin, hindi LOCK. Log lang ginagawa nito. -->
+(function(){
+  "use strict";
+
+  var LOGGER_ENDPOINT = "PHP/logger.php";
+  var FALLBACK_REASON = "PHP/logger.php wala pa — HAYAAAN MUNA, hindi FAIL";
+
+  // Sorted-keys JSON.stringify — para stable yung hash kahit iba yung key order ng strategy object.
+  function stableStringify(value){
+    if(value === null || typeof value !== "object") return JSON.stringify(value);
+    if(Array.isArray(value)){
+      var parts = [];
+      for(var i = 0; i < value.length; i++) parts.push(stableStringify(value[i]));
+      return "[" + parts.join(",") + "]";
+    }
+    var keys = Object.keys(value).sort();
+    var out = [];
+    for(var k = 0; k < keys.length; k++){
+      out.push(JSON.stringify(keys[k]) + ":" + stableStringify(value[keys[k]]));
+    }
+    return "{" + out.join(",") + "}";
+  }
+
+  function bytesToHex(bytes){
+    var hex = "";
+    for(var i = 0; i < bytes.length; i++){
+      var h = bytes[i].toString(16);
+      hex += (h.length === 1 ? "0" + h : h);
+    }
+    return hex;
+  }
+
+  // Sync fallback hash lang pag walang crypto.subtle (hal. non-secure context).
+  // Deterministic pa rin, pero HINDI to yung SHA-256 — pang-fallback lang, at naka-log na fallback sya.
+  function fallbackHash(text){
+    var hash = 2166136261;
+    for(var i = 0; i < text.length; i++){
+      hash ^= text.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return "fallback-fnv1a-" + (hash >>> 0).toString(16);
+  }
+
+  // getStrategyHash(strategy) — SHA-256 ng JSON.stringify ng strategy (sorted keys).
+  // Ito yung fingerprint — pag same hash, same strategy, nagamit na.
+  // HINDI to determinism hash. Yung determinism hash ay candles+logic, hindi strategy.
+  // Async: nagbabalik ng Promise<string> — crypto.subtle.digest ay async sa browser.
+  function getStrategyHash(strategy){
+    var text = stableStringify(strategy || {});
+    try{
+      var cryptoObj = (typeof window !== "undefined" && window.crypto) ? window.crypto : (typeof crypto !== "undefined" ? crypto : null);
+      if(cryptoObj && cryptoObj.subtle && typeof cryptoObj.subtle.digest === "function"){
+        var data = new TextEncoder().encode(text);
+        return cryptoObj.subtle.digest("SHA-256", data).then(function(buf){
+          return bytesToHex(new Uint8Array(buf));
+        }).catch(function(){
+          return fallbackHash(text);
+        });
+      }
+    }catch(e){}
+    // Walang crypto.subtle — fallback, hindi crash.
+    return Promise.resolve(fallbackHash(text));
+  }
+
+  // Sync na hash para sa mga caller na hindi pwedeng mag-await.
+  // HINDI to SHA-256 — fallback lang. Gamitin lang pang-display / pang-debug, hindi pang-fingerprint.
+  function getStrategyHashSync(strategy){
+    return fallbackHash(stableStringify(strategy || {}));
+  }
+
+  function safeString(v){
+    if(v === null || v === undefined) return null;
+    if(typeof v === "string") return v;
+    try{ return JSON.stringify(v); }catch(e){ return String(v); }
+  }
+
+  function safeNum(v){
+    return (typeof v === "number" && isFinite(v)) ? v : null;
+  }
+
+  // Save via PHP/logger.php. Pag wala pa yung PHP (404 / network error / hindi JSON),
+  // huwag mag-crash. Fallback: console.log + { ok: false, reason: FALLBACK_REASON }.
+  // Hindi pwedeng mag-FAIL yung HUNT dahil lang walang Logger.
+  function postLog(payload){
+    try{
+      if(typeof fetch !== "function"){
+        try{ console.log("[DJTECH_LOGGER] fetch wala — log hindi na-save (HAYAAAN MUNA):", payload); }catch(e){}
+        return Promise.resolve({ ok: false, reason: FALLBACK_REASON });
+      }
+      return fetch(LOGGER_ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      }).then(function(res){
+        if(!res || !res.ok) throw new Error("HTTP " + (res ? res.status : "no-response"));
+        return res.text().then(function(txt){
+          try{
+            var parsed = JSON.parse(txt);
+            if(parsed && typeof parsed === "object" && parsed.ok === true) return { ok: true, reason: null, warning: (parsed.warning || null), server: parsed };
+            // FINAL CHECK: pag bumalik { ok:false, reason:"NA-TEST NA..." }, ipakita yung reason, hindi generic "wala pa".
+            if(parsed && typeof parsed === "object" && parsed.ok === false) return { ok: false, reason: parsed.reason || parsed.warning || FALLBACK_REASON, warning: (parsed.warning || null), already_tested: !!parsed.already_tested, previous: (parsed.previous || null) };
+            return { ok: true, reason: null, server: parsed };
+          }catch(e){
+            // Hindi JSON yung bumalik (hal. PHP file wala pa, HTML 404 page) — HAYAAAN MUNA, hindi FAIL.
+            return { ok: false, reason: FALLBACK_REASON };
+          }
+        });
+      }).catch(function(err){
+        try{ console.log("[DJTECH_LOGGER] PHP/logger.php wala pa / hindi ma-reach — log hindi na-save (HAYAAAN MUNA, hindi FAIL):", payload, err); }catch(e){}
+        return { ok: false, reason: FALLBACK_REASON };
+      });
+    }catch(e){
+      try{ console.log("[DJTECH_LOGGER] log error — HAYAAAN MUNA, hindi FAIL:", payload, e); }catch(err){}
+      return Promise.resolve({ ok: false, reason: FALLBACK_REASON });
+    }
+  }
+
+  // logStrategy(strategy, huntResult)
+  // I-save: name, filename, file_hash, combinations_used (SL/TP/Trail JSON), hunt_result (PASSING, CLOSEST, NetR, PF), status, created_at.
+  // Status: TESTED / FINAL PASS / LIVE / RETIRED — pinapasa ng tumatawag. Default: TESTED.
+  // Walang fixed strategy numbers dito — yung SL/TP/Trail, galing sa huntResult na pinasa, hindi hardcoded.
+  function logStrategy(strategy, huntResult){
+    var strat = strategy || {};
+    var hunt = huntResult || {};
+    return getStrategyHash(strat).then(function(hash){
+      var payload = {
+        type: "strategy",
+        name: safeString(strat.name),
+        filename: "Strategy/Strategy.json",
+        file_hash: hash,
+        strategy_hash: hash,
+        combinations_used: safeString(hunt.combinations_used !== undefined ? hunt.combinations_used : (hunt.combos !== undefined ? hunt.combos : null)),
+        hunt_result: {
+          passing: (hunt.passing !== undefined ? hunt.passing : null),
+          passing_total: (hunt.passing_total !== undefined ? hunt.passing_total : (hunt.combos ? hunt.combos.length : null)),
+          closest: (hunt.closest !== undefined ? hunt.closest : (hunt.closest_combo !== undefined ? hunt.closest_combo : null)),
+          closest_combo: (hunt.closest_combo !== undefined ? hunt.closest_combo : null),
+          closest_netR: safeNum(hunt.closest_netR !== undefined ? hunt.closest_netR : hunt.closestNetR),
+          netR: safeNum(hunt.netR),
+          pf: safeNum(hunt.pf !== undefined ? hunt.pf : hunt.PF),
+          pass: (hunt.pass !== undefined ? hunt.pass : null)
+        },
+        status: safeString(hunt.status) || "TESTED",
+        created_at: new Date().toISOString()
+      };
+      return postLog(payload).then(function(r){
+        return { ok: r.ok, reason: r.reason || null, warning: (r.warning || null), already_tested: !!r.already_tested, previous: (r.previous || null), strategy_hash: hash };
+      });
+    }).catch(function(){
+      return { ok: false, reason: FALLBACK_REASON, strategy_hash: null };
+    });
+  }
+
+  // logTrade(trade, strategyHash)
+  // I-save per trade: strategy_hash, coin, period (BUILD/VALIDATE/ROBUSTNESS/FINAL/UNSEEN), entry_time, entry_price, exit_price, direction, sl, tp, trail, netR.
+  // Period: pinapasa ng trade object mismo (trade.period). Pag wala, UNSEEN — hindi hinuhulaan dito.
+  function logTrade(trade, strategyHash){
+    var t = trade || {};
+    var payload = {
+      type: "trade",
+      strategy_hash: safeString(strategyHash) || safeString(t.strategy_hash) || null,
+      coin: safeString(t.coin !== undefined ? t.coin : t.symbol),
+      period: safeString(t.period) || "UNSEEN",
+      entry_time: safeString(t.entry_time !== undefined ? t.entry_time : (t.t !== undefined ? t.t : t.entryTime)),
+      entry_price: safeNum(t.entry_price !== undefined ? t.entry_price : t.entry),
+      exit_price: safeNum(t.exit_price !== undefined ? t.exit_price : t.exit),
+      direction: safeString(t.direction),
+      sl: (t.sl !== undefined ? t.sl : (t.SL !== undefined ? t.SL : null)),
+      tp: (t.tp !== undefined ? t.tp : (t.TP !== undefined ? t.TP : null)),
+      trail: (t.trail !== undefined ? t.trail : (t.Trail !== undefined ? t.Trail : null)),
+      netR: safeNum(t.netR !== undefined ? t.netR : (t.pnlR !== undefined ? t.pnlR : t.r))
+    };
+    return postLog(payload).then(function(r){
+      return { ok: r.ok, reason: r.reason || null, warning: (r.warning || null), already_tested: !!r.already_tested, previous: (r.previous || null) };
+    }).catch(function(){
+      return { ok: false, reason: FALLBACK_REASON };
+    });
+  }
+
+  // logHuntRun(strategyHash, huntResult)
+  // I-save: strategy_hash, run_at, determinism_hash, combos, passing, closest_combo, closest_netR.
+  function logHuntRun(strategyHash, huntResult){
+    var hunt = huntResult || {};
+    var payload = {
+      type: "hunt_run",
+      strategy_hash: safeString(strategyHash) || safeString(hunt.strategy_hash) || null,
+      run_at: new Date().toISOString(),
+      determinism_hash: safeString(hunt.determinism_hash !== undefined ? hunt.determinism_hash : hunt.determinismHash),
+      combos: (hunt.combos !== undefined ? (Array.isArray(hunt.combos) ? hunt.combos.length : hunt.combos) : null),
+      passing: (hunt.passing !== undefined ? hunt.passing : null),
+      closest_combo: (hunt.closest_combo !== undefined ? hunt.closest_combo : (hunt.closest !== undefined ? hunt.closest : null)),
+      closest_netR: safeNum(hunt.closest_netR !== undefined ? hunt.closest_netR : hunt.closestNetR)
+    };
+    return postLog(payload).then(function(r){
+      return { ok: r.ok, reason: r.reason || null, warning: (r.warning || null), already_tested: !!r.already_tested, previous: (r.previous || null) };
+    }).catch(function(){
+      return { ok: false, reason: FALLBACK_REASON };
+    });
+  }
+
+  if(typeof window !== "undefined"){
+    window.DJTECH_LOGGER = {
+      logStrategy: logStrategy,
+      logTrade: logTrade,
+      logHuntRun: logHuntRun,
+      getStrategyHash: getStrategyHash,
+      getStrategyHashSync: getStrategyHashSync
+    };
+  }
+  if(typeof module !== "undefined" && module.exports){
+    module.exports = {
+      logStrategy: logStrategy,
+      logTrade: logTrade,
+      logHuntRun: logHuntRun,
+      getStrategyHash: getStrategyHash,
+      getStrategyHashSync: getStrategyHashSync
+    };
+  }
+})();
+<!-- END FILE: Js/Logger.js -->
+// ============================================================
+// END FILE [1/8]: Logger.js
+// ============================================================
+
+// ============================================================
+// START FILE [2/8]: Newbuilder.html
+// ============================================================
+<!-- START FILE: Newbuilder.html -->
+<!-- PATH: C:\xampp\htdocs\djtech\newbuilder\Newbuilder.html -->
+<!-- MAIN FILE. UI LANG, 0 inline script, walang compute dito. -->
+<!-- 1 FILE LANG. BAWAL ZIP. FULL PASTE lang, walang patch. -->
+<!-- HUWAG TANGGALIN: PRE / RUN / HUNT buttons, Debug buttons, Report, Determinism hash, COPY HUNT REPORT. -->
+<!-- AUTO RUN — diretso HUNT. Hindi dumadaan sa RUN (BUILD BACKTEST) step. -->
+<!--   Flow: pindutin AUTO RUN -> PRE CHECK (kung hindi pa PRE PASS) -> diretso RUN HUNT. -->
+<!--   Js/Newbuilder.js: yung btnAutoRun handler, dapat tumawag ng runHunt() diretso, hindi ng onRun(). -->
+<!-- PROGRESS LINE: #huntProgress, isang line lang, habang nag-HUNT. Pagkatapos, #huntBox report nag-o-overwrite. -->
+<!--   Js/Newbuilder.js: setHunt() dapat mag-update din ng #huntProgress (parehong text ng #huntStatus). -->
+<!--   Habang HUNT: "HUNT: TUMATAKBO..." Pagkatapos: "HUNT: TAPOS — report sa ibaba, nag-overwrite." -->
+<!-- FETCH: PHP/candles.php?action=candles lang. Walang ibang endpoint dito. -->
+<!-- SCRIPTS: Js/Config.js, Js/Core.js, Js/Signal.js, Js/System.js, Js/Pre.js, Js/Debug.js, Js/Hunt.js, Js/Logger.js, Js/Newbuilder.js. -->
+<!--   Walang sariling simulate dito. Compute nasa Js/Core.js (simulate) at Js/Hunt.js (runHunt) lang. -->
+<!--   Logger: Js/Logger.js lang yung pwedeng mag-save ng log. HTML, hindi nagse-save. -->
+<!-- SOURCE OF TRUTH: CHAT PASTE -->
+<!-- LAYOUT: 2-column <main> — kaliwa = controls, kanan = sticky REPORT panel. Sa mobile, balik 1-column, kanan sa baba. -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Newbuilder — Builder UI</title>
+<link rel="stylesheet" href="Css/Newbuilder.css">
+<script src="Js/Signal.js"></script>
+<script src="Js/System.js"></script>
+<style>
+/* LAYOUT LANG — 2-column main + sticky right REPORT. Walang logic / compute dito. */
+main{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:16px;align-items:start;max-width:1320px;margin:0 auto}
+.leftCol{display:flex;flex-direction:column;gap:16px;min-width:0}
+.leftCol .card{margin:0}
+.rightCol{position:sticky;top:16px;min-width:0}
+#rightReportCard{margin:0}
+#rightReportBox{white-space:pre-wrap;word-break:break-word}
+@media (max-width:900px){
+  main{grid-template-columns:1fr}
+  .rightCol{position:static}
+}
+/* TABS — 1 container, 2 tabs (LOGS / HUNT LOG). Display lang, walang logic. Radio + label, walang JS. */
+.tabradio{position:absolute;opacity:0;width:0;height:0;pointer-events:none}
+.tabbar{display:flex;gap:6px;margin:0 0 10px}
+.tabbar label{cursor:pointer;padding:6px 14px;border:1px solid;border-radius:6px 6px 0 0}
+#tabLogs:checked ~ .tabbar label[for="tabLogs"], #tabHunt:checked ~ .tabbar label[for="tabHunt"]{font-weight:700}
+#tabLogs:checked ~ #log{display:block}
+#tabLogs:checked ~ #huntBox{display:none}
+#tabHunt:checked ~ #log{display:none}
+#tabHunt:checked ~ #huntBox{display:block}
+#tabLogs:checked ~ #controlBox{display:none}
+#tabLogs:checked ~ #dbBox{display:none}
+#tabHunt:checked ~ #controlBox{display:none}
+#tabHunt:checked ~ #dbBox{display:none}
+#tabControl:checked ~ .tabbar label[for="tabControl"], #tabDb:checked ~ .tabbar label[for="tabDb"]{font-weight:700}
+#tabControl:checked ~ #log{display:none}
+#tabControl:checked ~ #huntBox{display:none}
+#tabControl:checked ~ #controlBox{display:block}
+#tabControl:checked ~ #dbBox{display:none}
+#tabDb:checked ~ #log{display:none}
+#tabDb:checked ~ #huntBox{display:none}
+#tabDb:checked ~ #controlBox{display:none}
+#tabDb:checked ~ #dbBox{display:block}
+</style>
+</head>
+<body>
+<header>
+  <h1>DJTECH NEWBUILDER VX</h1>
+  <p>Path: C:\xampp\htdocs\djtech\newbuilder\ &nbsp;|&nbsp; Fetch: PHP/candles.php?action=candles lang &nbsp;|&nbsp; UI lang, walang compute</p>
+</header>
+<main>
+  <div class="leftCol">
+  <div class="card">
+    <h2>1 — Period (BUILD)</h2>
+    <div class="row">
+      <div class="field"><label>FROM — BUILD (tunay na date, hindi undefined)</label><input id="fromInput" type="text" readonly value="2022-01-01T00:00:00Z"></div>
+      <div class="field"><label>TO — BUILD (tunay na date, hindi undefined)</label><input id="toInput" type="text" readonly value="2024-12-31T23:59:59Z"></div>
+      <div class="field"><label>Coin</label><select id="coinSelect"><option value="BTC">BTC</option><option value="ETH">ETH</option><option value="SOL">SOL</option><option value="XRP">XRP</option><option value="BNB">BNB</option></select></div>
+      <div class="field"><label>Strategy File</label><input type="text" readonly value="Strategy/Strategy.json"></div>
+    </div>
+    <p class="muted" style="margin:10px 0 0">FROM / TO galing sa Strategy.json periods na PASS. Hindi galing sa empty input. Bawal from=undefined. Fetch para sa Hunt: lahat ng 5 coins, FULL period 2022-01-01 to 2026-11-30.</p>
+  </div>
+  <div class="card">
+    <h2 style="display:none">2 — PRE CHECK muna bago mag-run</h2>
+    <div class="row"><button id="btnPre" type="button">RUN PRE CHECK</button><button id="btnAutoRun" type="button" title="AUTO RUN: PRE CHECK (kung hindi pa PRE PASS) -> diretso RUN HUNT">AUTO RUN</button><button id="btnRun" type="button" disabled>RUN</button><button id="btnClear" type="button">CLEAR LOG</button><span id="preStatus" class="idle">PRE: HINDI PA NA-RUN</span></div>
+    <p class="muted">Walang run pag walang PRE. PRE analysis, kasama sa system. RUN naka-disable hangga't hindi PRE PASS. AUTO RUN — diretso HUNT, hindi dumadaan sa RUN step.</p>
+    <div class="hashLine" id="detBox">Determinism hash: (hindi pa na-check)
+<span id="detStatus" class="idle">DETERMINISM: HINDI PA NA-RUN</span></div>
+    <div class="row" style="margin-top:10px"><button id="btnDetHash" type="button">CHECK DETERMINISM HASH</button></div>
+    <!-- TABS: 1 container, 4 tabs. TAB 1 = #log (LOGS), TAB 2 = #huntBox (HUNT LOG), TAB 3 = #controlBox (CONTROL), TAB 4 = #dbBox (DB). Default: TAB 1. -->
+    <input type="radio" name="djtechTab" id="tabLogs" class="tabradio" checked>
+    <input type="radio" name="djtechTab" id="tabHunt" class="tabradio">
+    <input type="radio" name="djtechTab" id="tabControl" class="tabradio">
+    <input type="radio" name="djtechTab" id="tabDb" class="tabradio">
+    <div class="tabbar"><label for="tabLogs">LOGS</label><label for="tabHunt">HUNT LOG</label><label for="tabControl">CONTROL</label><label for="tabDb">DB</label></div>
+    <!-- TAB 3 CONTROL: START / PAUSE / CONTINUE / STOP + Paper Mode + Sleepmode. Js/Control.js + Js/Sleep.js yung nag-wire. Hindi ito yung 8 buttons. -->
+    <div id="controlBox">
+      <div class="row"><button id="btnStart" type="button">START</button><button id="btnPause" type="button">PAUSE</button><button id="btnContinue" type="button">CONTINUE</button><button id="btnStop" type="button">STOP</button></div>
+      <div class="row"><span id="controlStatusText">STATUS: READY</span></div>
+      <div class="row"><button id="btnPaperToggle" type="button">PAPER MODE: ON</button><span id="paperModeText">PAPER MODE — walang live order</span></div>
+      <div class="row"><span id="cooldownText">COOLDOWN / SLEEPMODE: OFF — NO FINAL PASS streak: 0/2</span></div>
+      <div class="row"><span id="sleepText">SLEEPMODE: OFF</span></div>
+    </div>
+    <!-- TAB 4 DB: text lang. Js/Db.js yung nagbasa sa #log / #huntBox / #detBox. Walang bagong fetch. -->
+    <div id="dbBox">
+      <div>Candles: <span id="dbCandles">(wala pa — mag-PRE CHECK muna)</span></div>
+      <div>M30: <span id="dbM30">(wala pa — mag-HUNT muna)</span></div>
+      <div>Last fetch: <span id="dbLastFetch">(wala pa)</span></div>
+      <div>Cache — candles: <span id="dbCacheCandles">(wala pa)</span></div>
+      <div>Cache — HUNT result: <span id="dbCacheHunt">(wala pa)</span></div>
+      <div>Determinism hash: <span id="dbHash">(wala pa)</span></div>
+    </div>
+    <div id="huntBox">HUNT READY. Mag-PRE CHECK muna, saka pindutin RUN HUNT.</div>
+    <div id="log" style="margin-top:10px">READY. Pindutin RUN PRE CHECK.</div>
+  </div>
+  <div class="card" style="display:none">
+    <h2>4 — REPORT / FINAL NOTE — DJTECH_DEBUG.buildReport / runDebug</h2>
+    <div class="row"><button id="btnReport" type="button">BUILD REPORT / FINAL NOTE</button><span id="reportStatus" class="idle">REPORT: HINDI PA NA-RUN</span></div>
+    <p class="muted">Magpapakita ng Core hash, Config hash, Data hash, Determinism hash, PASS / FAIL, first failing trade, per-coin summary, Max DD, trades / day.</p>
+    <div id="reportBox">REPORT READY. Pindutin BUILD REPORT / FINAL NOTE.</div>
+  </div>
+  <div class="card" style="display:none">
+    <h2>3 — DEBUG CHECKS — Js/Debug.js</h2>
+    <div class="row"><button class="debugBtn" id="btnDbgInvariants" type="button">Invariants</button><button class="debugBtn" id="btnDbgZeroCost" type="button">Zero-cost</button><button class="debugBtn" id="btnDbgLookahead" type="button">Lookahead canary</button><button class="debugBtn" id="btnDbgRecon" type="button">Reconciliation</button><button class="debugBtn" id="btnDbgData" type="button">Data checks</button><button class="debugBtn" id="btnDbgPerf" type="button">Performance</button><span id="debugStatus" class="idle">DEBUG: HINDI PA NA-RUN</span></div>
+    <p class="muted">Bawat button magpapakita ng PASS / FAIL + errors. Pag walang DJTECH_DEBUG / walang Core / walang data — FAIL, hindi PASS, hindi blank.</p>
+    <div id="debugLog">DEBUG READY. Mag-PRE CHECK muna para may candles / strategy / config.</div>
+  </div>
+  <div class="card" style="display:none">
+    <h2>6 — HUNT — Js/Hunt.js</h2>
+    <div class="row"><button id="btnHunt" type="button" disabled>RUN HUNT</button><button id="btnCopyHunt" type="button" disabled>COPY HUNT REPORT</button><span id="huntStatus" class="idle">HUNT: HINDI PA NA-RUN</span></div>
+    <p class="muted" style="display:none">RUN HUNT disabled hangga't hindi PRE PASS. Walang PRE = walang HUNT. Compute nasa Js/Hunt.js lang — 27 combos (SL x TP x Trail), 4 periods, per combo per coin per period.</p>
+    <div id="huntProgress" class="idle">HUNT PROGRESS: HINDI PA NA-RUN</div>
+  </div>
+  <div class="card" style="display:none">
+    <h2>7 — Ano ang ginagawa ng UI na ito</h2>
+    <p class="muted" style="margin:0;line-height:1.7"><span class="pill">UI LANG</span>&nbsp; Nagpapakita ng FROM / TO / Coin, nagpa-PRE CHECK, at nagfe-fetch lang.<br><span class="pill">WALANG COMPUTE</span>&nbsp; Walang backtest, walang Net R, walang Hunt compute dito. Compute nasa Js/Core.js / Js/Hunt.js lang.<br><span class="pill">PRE LANG</span>&nbsp; checkConfig (FEE_A) + checkStrategy (Strategy.json) + checkCandlesShape (t / o / h / l / c / v) + checkGolden + detectPre / runPre — nasa Js/Pre.js.<br><span class="pill">DEBUG LANG</span>&nbsp; Invariants / Zero-cost / Lookahead / Reconciliation / Data / Performance + Report / Final Note — nasa Js/Debug.js.<br><span class="pill">HUNT LANG</span>&nbsp; RUN HUNT tumatawag lang sa DJTECH_HUNT.runHunt — nasa Js/Hunt.js.<br><span class="pill">AUTO RUN</span>&nbsp; Diretso HUNT. PRE CHECK (kung hindi pa PRE PASS) -> diretso RUN HUNT. Hindi dumadaan sa RUN step.<br><span class="pill">DETERMINISM</span>&nbsp; Determinism hash galing sa DJTECH_CORE — determinismHash / getHash / hash.<br><span class="pill">FETCH LANG</span>&nbsp; PHP/candles.php?action=candles lang. Walang ibang endpoint.<br><span class="pill">LOG LANG</span>&nbsp; Js/Logger.js lang yung pwedeng mag-save ng log, via PHP/logger.php. HTML, hindi nagse-save.</p>
+  </div>
+  </div>
+  <aside class="rightCol" style="display:none">
+    <div class="card" id="rightReportCard">
+      <h2>REPORT</h2>
+      <p class="muted">Sticky — naka-stay sa kanan habang nag-scroll ka sa kaliwa.</p>
+      <div id="rightReportBox">REPORT READY. Mag-PRE CHECK + HUNT muna.</div>
+    </div>
+  </aside>
+</main>
+<script src="Js/Config.js"></script>
+<script src="Js/Core.js"></script>
+<script src="Js/Pre.js"></script>
+<script src="Js/Debug.js"></script>
+<script src="Js/Hunt.js"></script>
+<script src="Js/Logger.js"></script>
+<script src="Js/DbSave.js"></script>
+<script src="Js/AutoRun.js"></script>
+<script src="Js/Newbuilder.js"></script>
+  <script src="Js/Control.js"></script>
+  <script src="Js/Db.js"></script>
+  <script src="Js/Sleep.js"></script>
+</body>
+</html>
+<!-- END FILE: Newbuilder.html -->
+// ============================================================
+// END FILE [2/8]: Newbuilder.html
+// ============================================================
+
+// ============================================================
+// START FILE [3/8]: Newbuilder.js
+// ============================================================
+"use strict";
+/* Newbuilder.js — BUILD LANG — FINAL PLAN — Strategy14-MIX12 LOCKED */
+/* BASE: Strategy.json lookback 48, signal 48-H1-breakout, H1, session 08-22, coins BTC ETH SOL XRP BNB */
+/* BASE_GRID: sl [4.5,4.5,4.5], tp [6.25,6.5,6.75], trail [1.5,1.55,1.6] */
+/* HUWAG GALAWIN: Pass rules, Strategy14-MIX12 LOCKED, HUNT logic, TOP 1 sort, Monthly Income, COPY, fetch, buttons, header, tabs, HUNT box, Right box, 1 STATUS LINE */
+
+var HUNT_COINS = ["BTC","ETH","SOL","XRP","BNB"];
+var lastCandles = [], lastStrategy = null, lastConfig = {}, lastPreResult = null;
+var lastDetHash = "", lastDetError = "", lastHuntText = "", lastAutoText = "";
+var huntBusy = false, autoRunning = false, prePassed = false;
+var huntResultCache = {}, candleCacheId = "";
+var huntBox = null, rightReportBox = null, oneStatusLine = null;
+var btnCopyHunt = null, btnCopyHuntTop = null, huntDoneResolver = null;
+
+function isNumB(v){ return typeof v === "number" && isFinite(v); }
+function log(m){ try{ if(typeof console !== "undefined") console.log(m); }catch(e){} }
+function setHunt(status, msg){
+  try{ if(oneStatusLine) oneStatusLine.textContent = msg; }catch(e){}
+  try{ if(typeof document !== "undefined" && document.getElementById){ var el = document.getElementById("statusLine"); if(el) el.textContent = msg; } }catch(e){}
+  // FIX 1: bukod sa statusLine, i-append din sa huntBox / LOGS box — bagong line, huwag burahin yung luma.
+  try{
+    var lb = huntBox;
+    if(!lb && typeof document !== "undefined"){ lb = document.getElementById("huntBox") || document.getElementById("logsBox") || document.getElementById("LOGS_BOX") || document.getElementById("logs-box") || document.getElementById("hunt-box"); }
+    if(lb){
+      var line = String(msg == null ? "" : msg);
+      if("value" in lb && typeof lb.value === "string"){ lb.value = lb.value ? (lb.value + "\n" + line) : line; try{ lb.scrollTop = lb.scrollHeight; }catch(e){} }
+      else { lb.textContent = lb.textContent ? (lb.textContent + "\n" + line) : line; try{ lb.scrollTop = lb.scrollHeight; }catch(e){} }
+    }
+  }catch(e){}
+}
+function fmtNum(v){ if(v===null||v===undefined) return "(wala)"; if(typeof v==="number" && !isFinite(v)) return String(v); if(typeof v==="number") return v.toFixed(4); return String(v); }
+function cloneStrategy(s){ return JSON.parse(JSON.stringify(s || {})); }
+function deepCloneKeepFn(v){
+  if(Array.isArray(v)) return v.map(deepCloneKeepFn);
+  if(v && typeof v === "object"){ var o={}; for(var k in v){ if(Object.prototype.hasOwnProperty.call(v,k)) o[k]=deepCloneKeepFn(v[k]); } return o; }
+  return v;
+}
+function getHunt(){ return (typeof window!=="undefined" && window.DJTECH_HUNT) ? window.DJTECH_HUNT : null; }
+function totalMonthsInfo(){ return { months: 59 }; }
+function updateDeterminismHash(){}
+
+/* ---------- PRE — FIX 2: PRE MAG-LOAD + PER-COIN + TIMEOUT 15s ---------- */
+function fetchWithTimeout(url, ms){
+  var timeoutMs = ms || 15000;
+  return new Promise(function(resolve, reject){
+    var done=false, timer=null, ctrl=null;
+    try{
+      if(typeof AbortController !== "undefined"){ ctrl = new AbortController(); }
+      timer = setTimeout(function(){
+        if(done) return; done=true;
+        try{ if(ctrl) ctrl.abort(); }catch(e){}
+        var err = new Error("TIMEOUT after "+timeoutMs+"ms: "+url); err.name="TimeoutError"; reject(err);
+      }, timeoutMs);
+      var opts = { cache:"no-store" };
+      if(ctrl) opts.signal = ctrl.signal;
+      fetch(url, opts).then(function(r){
+        if(done) return; done=true; clearTimeout(timer); resolve(r);
+      }, function(e){
+        if(done) return; done=true; clearTimeout(timer); reject(e);
+      });
+    }catch(e){ if(timer) clearTimeout(timer); reject(e); }
+  });
+}
+function loadScriptOnce(src){
+  return new Promise(function(resolve){
+    try{
+      if(typeof document === "undefined"){ resolve(false); return; }
+      var ex = document.querySelector('script[src="'+src+'"]');
+      if(ex){ resolve(true); return; }
+      var done=false;
+      var timer=setTimeout(function(){ if(done) return; done=true; resolve(false); }, 15000);
+      var sc = document.createElement("script");
+      sc.src = src;
+      sc.onload = function(){ if(done) return; done=true; clearTimeout(timer); resolve(true); };
+      sc.onerror = function(){ if(done) return; done=true; clearTimeout(timer); resolve(false); };
+      document.head.appendChild(sc);
+    }catch(e){ resolve(false); }
+  });
+}
+async function fetchJSONFirst(urls){
+  for(var i=0;i<urls.length;i++){
+    try{
+      var r = await fetchWithTimeout(urls[i], 15000);
+      if(!r.ok) continue;
+      var j = await r.json();
+      if(j) return j;
+    }catch(e){
+      if(e && e.name==="TimeoutError"){ throw e; }
+    }
+  }
+  return null;
+}
+function normalizeCandles(raw){
+  if(Array.isArray(raw)) return raw;
+  if(raw && Array.isArray(raw.candles)) return raw.candles;
+  if(raw && Array.isArray(raw.data)) return raw.data;
+  if(raw && raw.BTC && Array.isArray(raw.BTC)) {
+    var out=[];
+    ["BTC","ETH","SOL","XRP","BNB"].forEach(function(c){ (raw[c]||[]).forEach(function(b){ var nb=Object.assign({},b); nb.coin=c; out.push(nb); }); });
+    return out;
+  }
+  return [];
+}
+async function runPre(){
+  if(prePassed && lastCandles && lastCandles.length && lastStrategy) return true;
+  setHunt("idle","PRE LOADING...");
+  try{
+    var strat = null;
+    try{ strat = await fetchJSONFirst(["Strategy/Strategy.json","../Strategy/Strategy.json","Strategy.json","./Strategy/Strategy.json"]); }
+    catch(e){ if(e && e.name==="TimeoutError"){ setHunt("fail","PRE FAIL — Strategy timeout 15s"); log("PRE FAIL — Strategy timeout 15s"); prePassed=false; return false; } throw e; }
+    if(!strat || !strat.grid){ setHunt("fail","PRE FAIL — kulang Strategy.json"); log("PRE FAIL — kulang Strategy.json"); prePassed=false; return false; }
+    if(typeof window!=="undefined" && !window.DJTECH_SIGNAL){ var sigOk = await loadScriptOnce("Js/Signal.js"); if(!sigOk) sigOk = await loadScriptOnce("../Js/Signal.js"); if(!sigOk){ setHunt("fail","PRE FAIL — Signal timeout 15s / load fail"); log("PRE FAIL — Signal timeout 15s / load fail"); prePassed=false; return false; } }
+    if(typeof window!=="undefined" && !window.DJTECH_SYSTEM){ var sysOk = await loadScriptOnce("Js/System.js"); if(!sysOk) sysOk = await loadScriptOnce("../Js/System.js"); if(!sysOk){ setHunt("fail","PRE FAIL — System timeout 15s / load fail"); log("PRE FAIL — System timeout 15s / load fail"); prePassed=false; return false; } }
+    var sig = (typeof window!=="undefined") ? window.DJTECH_SIGNAL : null;
+    var sys = (typeof window!=="undefined") ? window.DJTECH_SYSTEM : null;
+    if(!sig || !sys){ setHunt("fail","PRE FAIL — kulang Signal / System"); log("PRE FAIL — kulang Signal / System"); prePassed=false; return false; }
+    // CANDLES: PER-COIN, tulad ng Hunt.js. Plural nag-400. Singular, 1 coin per fetch. YYYY-MM-DD lang.
+    var from="2022-01-01", to="2026-11-30";
+    var candles=[];
+    var coinList=["BTC","ETH","SOL","XRP","BNB"];
+    for(var ci2=0; ci2<coinList.length; ci2++){
+      var cCoin=coinList[ci2];
+      var cUrl="PHP/candles.php?action=candles&from="+from+"&to="+to+"&coin="+cCoin;
+      var cRaw=null;
+      try{
+        var cRes=null;
+        try{ cRes=await fetchWithTimeout(cUrl, 15000); }
+        catch(e){ if(e && e.name==="TimeoutError"){ setHunt("fail","PRE FAIL — candles "+cCoin+" timeout 15s"); log("PRE FAIL — candles "+cCoin+" timeout 15s"); prePassed=false; return false; } throw e; }
+        if(!cRes || !cRes.ok){ setHunt("fail","PRE FAIL — candles "+cCoin+" fetch "+(cRes?cRes.status:"no response")); log("PRE FAIL — candles "+cCoin+" fetch "+(cRes?cRes.status:"no response")); prePassed=false; return false; }
+        var cTxt=await cRes.text();
+        try{ cRaw=JSON.parse(cTxt); }catch(e){ cRaw=null; }
+      }catch(e){
+        if(prePassed===false) return false;
+        setHunt("fail","PRE FAIL — candles "+cCoin+" fetch error"); log("PRE FAIL — candles "+cCoin+" fetch error: "+(e&&e.message?e.message:e)); prePassed=false; return false;
+      }
+      var cArr=normalizeCandles(cRaw);
+      if(!cArr || !cArr.length){
+        setHunt("fail","PRE FAIL — candles "+cCoin+" 0");
+        log("PRE FAIL — candles "+cCoin+" 0");
+        prePassed=false; return false;
+      }
+      for(var cj2=0; cj2<cArr.length; cj2++){ var nb=Object.assign({}, cArr[cj2]); nb.coin=cCoin; candles.push(nb); }
+      setHunt("idle","PRE — "+cCoin+" candles "+cArr.length+" OK");
+    }
+    if(!candles || !candles.length){ setHunt("fail","PRE FAIL — kulang candles (0)"); log("PRE FAIL — kulang candles"); prePassed=false; return false; }
+    lastStrategy = strat;
+    lastCandles = candles;
+    lastConfig = { strategy:strat, signal:sig, system:sys, coins:HUNT_COINS.slice(), from:from, to:to, candlesFetch:"per-coin" };
+    lastPreResult = { ok:true, strategy:strat, signal:sig, system:sys, candles:candles.length, from:from, to:to };
+    candleCacheId = from+"|"+to+"|per-coin:BTC,ETH,SOL,XRP,BNB|"+candles.length;
+    prePassed = true;
+    setHunt("idle","PRE PASS — candles "+candles.length+" | READY");
+    return true;
+  }catch(e){
+    prePassed=false;
+    setHunt("fail","PRE FAIL — "+(e && e.message ? e.message : e));
+    log("PRE FAIL — "+(e && e.message ? e.message : e));
+    return false;
+  }
+}
+
+/* ---------- 1. RUIN fix ---------- */
+function periodPassOf(cb, period){ return !!(cb && cb.perPeriod && cb.perPeriod[period] && cb.perPeriod[period].periodPass === true); }
+function passCountOf(cb, period){ var pp = cb && cb.perPeriod ? cb.perPeriod[period] : null; return pp && isNumB(pp.passCount) ? pp.passCount : 0; }
+function screenFinalPass(cb){
+  var b = periodPassOf(cb,"BUILD"), v = periodPassOf(cb,"VALIDATE"), r = periodPassOf(cb,"ROBUSTNESS");
+  var ruin = false;
+  if(cb && (cb.ruin===true || cb.RUIN===true)) ruin = true;
+  if(cb && cb.perPeriod){ ["BUILD","VALIDATE","ROBUSTNESS"].forEach(function(p){ var pp=cb.perPeriod[p]; if(pp && pp.ruin===true) ruin=true; }); }
+  return { buildPass:b, validatePass:v, robustnessPass:r, ruin:ruin, finalPass:(b===true && v===true && r===true && !ruin) };
+}
+
+/* ---------- BUILD-only helpers ---------- */
+function comboKey(sl,tp,trail){ return sl+"|"+tp+"|"+String(trail); }
+function topKey(t){ return t ? (t.sl+"|"+t.tp+"|"+String(t.trail)) : "(wala)"; }
+function round2(v){ return Math.round(v*100)/100; }
+function buildEndFundOf(cb){ var pp=cb && cb.perPeriod ? cb.perPeriod.BUILD : null; if(pp && isNumB(pp.equityEnd)) return pp.equityEnd; return null; }
+function buildMaxDDOf(cb){ var pp=cb && cb.perPeriod ? cb.perPeriod.BUILD : null; if(pp && isNumB(pp.maxDDPesos)) return pp.maxDDPesos; if(pp && isNumB(pp.MaxDD)) return pp.MaxDD; return 0; }
+function medianOf(a){ var s=a.slice().sort(function(x,y){return x-y;}); var m=Math.floor(s.length/2); return s.length%2 ? s[m] : (s[m-1]+s[m])/2; }
+function buildMetrics(cb){
+  var pp = cb && cb.perPeriod ? cb.perPeriod.BUILD : null;
+  if(!pp) return { complete:false };
+  var nets=[];
+  for(var i=0;i<HUNT_COINS.length;i++){ var s=pp[HUNT_COINS[i]]; if(!s || !isNumB(s.NetR)) return { complete:false }; nets.push(s.NetR); }
+  var prof=0; for(var j=0;j<nets.length;j++){ if(nets[j]>0) prof++; }
+  var bef=buildEndFundOf(cb); if(bef===null) return { complete:false };
+  return { complete:true, key:comboKey(cb.sl,cb.tp,cb.trail), buildPass:pp.periodPass===true, buildNetR:isNumB(pp.NetR)?pp.NetR:0, buildEndFund:bef, buildMaxDD:buildMaxDDOf(cb), passCount:isNumB(pp.passCount)?pp.passCount:0, profitableCoins:prof, medianNetR:medianOf(nets), worstNetR:Math.min.apply(null,nets) };
+}
+
+/* ---------- 2. MIX center galing r.combos + perPeriod.BUILD.equityEnd ---------- */
+var BASE_GRID = { sl:[4.5,4.5,4.5], tp:[6.25,6.5,6.75], trail:[1.5,1.55,1.6] };
+function dedupeGrid(g){ function uq(a){ if(!Array.isArray(a)) return []; var o=[],seen={}; for(var i=0;i<a.length;i++){ var k=String(a[i]); if(seen[k]) continue; seen[k]=true; o.push(a[i]); } return o; } g=g||{}; return { sl:uq(g.sl), tp:uq(g.tp), trail:uq(g.trail) }; }
+function dedupeCombos(list){ var o=[],seen={}; for(var i=0;i<list.length;i++){ var cb=list[i]; if(!cb) continue; var k=comboKey(cb.sl,cb.tp,cb.trail); if(seen[k]) continue; seen[k]=true; o.push(cb); } return o; }
+function huntStrategy(s){ var ns=cloneStrategy(s||{}); ns.grid=dedupeGrid(BASE_GRID); return ns; }
+function gridCenterOf(strategy){
+  var g=strategy && strategy.grid; if(!g || !Array.isArray(g.sl) || !Array.isArray(g.tp) || !Array.isArray(g.trail)) return null;
+  function c(a){ if(!a.length) return null; if(a.length===1) return a[0]; return a[Math.floor(a.length/2)]; }
+  var a=c(g.sl), b=c(g.tp), d=c(g.trail); if(a===null||b===null||d===null) return null; return { sl:a, tp:b, trail:d };
+}
+
+/* ---------- 3. BUILD-only Stability Ranking ---------- */
+function stabilityRank(combos){
+  var ranked=[];
+  for(var i=0;i<combos.length;i++){ var m=buildMetrics(combos[i]); if(m.complete) ranked.push({ cb:combos[i], m:m }); }
+  ranked.sort(function(a,b){
+    if(a.m.passCount!==b.m.passCount) return b.m.passCount-a.m.passCount;
+    if(a.m.profitableCoins!==b.m.profitableCoins) return b.m.profitableCoins-a.m.profitableCoins;
+    if(a.m.medianNetR!==b.m.medianNetR) return b.m.medianNetR-a.m.medianNetR;
+    if(a.m.worstNetR!==b.m.worstNetR) return b.m.worstNetR-a.m.worstNetR;
+    return a.m.key<b.m.key?-1:1;
+  });
+  return ranked;
+}
+function isBetterStability(a,b){
+  if(a.passCount!==b.passCount) return a.passCount>b.passCount;
+  if(a.profitableCoins!==b.profitableCoins) return a.profitableCoins>b.profitableCoins;
+  if(a.medianNetR!==b.medianNetR) return a.medianNetR>b.medianNetR;
+  if(a.worstNetR!==b.worstNetR) return a.worstNetR>b.worstNetR;
+  return a.key<b.key;
+}
+
+/* ---------- 5. TOP 3 centers ---------- */
+function top3Centers(combos){
+  var c1=null,c2=null,c3=null;
+  for(var i=0;i<combos.length;i++){ var cb=combos[i]; var m=buildMetrics(cb); if(!m.complete) continue;
+    if(!c1 || m.buildEndFund>buildMetrics(c1).buildEndFund || (m.buildEndFund===buildMetrics(c1).buildEndFund && m.key<buildMetrics(c1).key)) c1=cb;
+    if(!c2 || isBetterStability(m,buildMetrics(c2))) c2=cb;
+    if(!c3 || m.buildMaxDD<buildMetrics(c3).buildMaxDD || (m.buildMaxDD===buildMetrics(c3).buildMaxDD && m.key<buildMetrics(c3).key)) c3=cb;
+  }
+  var out=[],seen={};
+  [{cb:c1,kind:"C1 Profit"},{cb:c2,kind:"C2 Stability"},{cb:c3,kind:"C3 Lowest MaxDD"}].forEach(function(p){
+    if(!p.cb) return; var k=comboKey(p.cb.sl,p.cb.tp,p.cb.trail); if(seen[k]) return; seen[k]=true; out.push({ cb:p.cb, m:buildMetrics(p.cb), kind:p.kind });
+  });
+  return out;
+}
+
+/* ---------- 4. Neighborhood + ISOLATED ---------- */
+function neighborhoodCheck(gridResults){
+  var iso={};
+  for(var gi=0;gi<gridResults.length;gi++){
+    var gr=gridResults[gi]; if(!gr.center) continue;
+    var cKey=comboKey(gr.center.sl,gr.center.tp,gr.center.trail);
+    var centerCb=null, neighbors=[];
+    for(var ci=0;ci<gr.combos.length;ci++){ var cb=gr.combos[ci]; if(comboKey(cb.sl,cb.tp,cb.trail)===cKey) centerCb=cb; else neighbors.push(cb); }
+    if(!centerCb || !neighbors.length) continue;
+    var cM=buildMetrics(centerCb); if(!cM.complete || !(cM.buildNetR>0)) continue;
+    var nPass=0; for(var ni=0;ni<neighbors.length;ni++){ var nM=buildMetrics(neighbors[ni]); if(nM.complete && nM.buildPass) nPass++; }
+    if(nPass/neighbors.length < 1/3){ iso[cKey]={ center:gr.center, neighborsTotal:neighbors.length, neighborsPass:nPass }; }
+  }
+  return iso;
+}
+
+/* ---------- MIX grid + QA ---------- */
+function buildMixGrid(top1, lockedSL){
+  var tpC=top1.tp, trC=top1.trail;
+  var tp0=round2(tpC-0.25); if(tp0<=0) tp0=0.25;
+  var tp=[tp0,round2(tpC),round2(tpC+0.25)];
+  var trail;
+  if(trC===null||trC===undefined){ trail=[null,null,null]; }
+  else { var tr0=round2(trC-0.05); if(tr0<0.05) tr0=0.05; trail=[tr0,round2(trC),round2(trC+0.05)]; }
+  return { sl:[lockedSL,lockedSL,lockedSL], tp:tp, trail:trail };
+}
+function mixQACheck(newStrat, baseStrat){
+  var errs=[]; var g=newStrat.grid||{};
+  if(!Array.isArray(g.sl)||g.sl.length!==3) errs.push("grid.sl hindi array ng 3");
+  if(!Array.isArray(g.tp)||g.tp.length!==3) errs.push("grid.tp hindi array ng 3");
+  if(!Array.isArray(g.trail)||g.trail.length!==3) errs.push("grid.trail hindi array ng 3");
+  if(newStrat.timeframe!==baseStrat.timeframe) errs.push("timeframe nagbago");
+  if(newStrat.signal!==baseStrat.signal) errs.push("signal nagbago");
+  if(newStrat.lookback!==baseStrat.lookback) errs.push("lookback nagbago");
+  if(newStrat.trend!==baseStrat.trend) errs.push("trend nagbago");
+  if(newStrat.session!==baseStrat.session) errs.push("session nagbago");
+  if(JSON.stringify(newStrat.coins||[])!==JSON.stringify(baseStrat.coins||[])) errs.push("coins nagbago");
+  return { pass:errs.length===0, errors:errs };
+}
+
+/* ---------- HUNT direct ---------- */
+function runHuntDirect(strategy){
+  var hunt=getHunt(); if(!hunt || typeof hunt.runHunt!=="function"){ log("DJTECH_HUNT.runHunt hindi nakita."); return null; }
+  var hKey="";
+  try{ hKey=JSON.stringify(strategy||{})+"|candleCacheId="+candleCacheId+"|detHash="+(lastDetHash||"")+"|config="+JSON.stringify(lastConfig||{}); }catch(e){ hKey=""; }
+  if(hKey && huntResultCache[hKey]){ var c=deepCloneKeepFn(huntResultCache[hKey]); if(c && Array.isArray(c.combos)) c.combos=dedupeCombos(c.combos); return c; }
+  try{
+    var hr=hunt.runHunt({ candles:deepCloneKeepFn(lastCandles), strategy:deepCloneKeepFn(strategy), signal:deepCloneKeepFn(window.DJTECH_SIGNAL), system:deepCloneKeepFn(window.DJTECH_SYSTEM), config:deepCloneKeepFn(lastConfig), coins:HUNT_COINS.slice(), pre:deepCloneKeepFn(lastPreResult) });
+    if(hr && Array.isArray(hr.combos)) hr.combos=dedupeCombos(hr.combos);
+    if(hKey && hr && typeof hr==="object"){ if(Object.keys(huntResultCache).length>=50) huntResultCache={}; huntResultCache[hKey]=deepCloneKeepFn(hr); }
+    return hr;
+  }catch(e){ log("HUNT error: "+(e&&e.message?e.message:e)); return null; }
+}
+
+/* ---------- 10. Flow: PRE -> BUILD HUNT -> BUILD ranking -> MIX (BUILD lang) -> FREEZE -> SCREENING ---------- */
+/* ---------- 9. Budget: max 5 rounds, max 27 / round ---------- */
+/* ---------- 7. Status: FINAL PASS FOUND / NO FINAL PASS FOUND / NO ELIGIBLE CANDIDATES ---------- */
+/* ---------- 8. FINAL = report lang, hindi kasama sa PASS ---------- */
+async function runAuto(){
+  if(huntBusy) return false;
+  huntBusy=true; autoRunning=true;
+  try{
+    var runId="AUTO-"+new Date().toISOString().replace(/[:.]/g,"-");
+    setHunt("idle","AUTO RUN TUMATAKBO... PRE -> Round 1/5");
+    await new Promise(function(r){ setTimeout(r,50); });
+    if(!prePassed || !lastCandles || !lastCandles.length || !lastStrategy){
+      var preOk=false; try{ preOk=await runPre(); }catch(e){ preOk=false; }
+      if(!preOk || !prePassed){ setHunt("fail","AUTO RUN TAPOS — PRE FAIL | rounds 0/5"); return false; }
+    }
+    var baseStrategy=huntStrategy(lastStrategy);
+    var lockedSL=baseStrategy.grid.sl[0];
+    var baseCenter=gridCenterOf(baseStrategy);
+    var rounds=0, stopReason="", autoStatus="RUNNING";
+    var prevTop1Key=null, sameStreak=0;
+    var shortlist=[], shortlistKeys={}, frozenCombos={}, dataIncomplete=false, roundLines=[], screenLines=[];
+    var roundCenters=null, lastTestedGrid=null, lastTestedRound=0, bestPass=null, finalPassCount=0;
+    while(rounds<5){
+      rounds++;
+      if(window.DJTECH_CONTROL && window.DJTECH_CONTROL.state && window.DJTECH_CONTROL.state.stop){ autoStatus="STOPPED BY USER"; stopReason="STOPPED BY USER"; break; }
+      var gridStrategies=[], centersUsedKeys=[];
+      if(rounds===1){ gridStrategies.push({ strategy:cloneStrategy(baseStrategy), center:baseCenter }); if(baseCenter) centersUsedKeys.push(comboKey(baseCenter.sl,baseCenter.tp,baseCenter.trail)); }
+      else{
+        for(var ci=0;ci<roundCenters.length;ci++){
+          var ng=buildMixGrid(roundCenters[ci],lockedSL);
+          var ns=cloneStrategy(baseStrategy); ns.grid=ng;
+          if(!mixQACheck(ns,baseStrategy).pass) continue;
+          gridStrategies.push({ strategy:ns, center:roundCenters[ci] });
+          centersUsedKeys.push(comboKey(roundCenters[ci].sl,roundCenters[ci].tp,roundCenters[ci].trail));
+        }
+      }
+      if(!gridStrategies.length){ stopReason="SEARCH Round "+rounds+": walang valid center grid (MIX QA FAIL lahat)"; autoStatus="NO FINAL PASS FOUND"; break; }
+      setHunt("idle","AUTO RUN TUMATAKBO... Round "+rounds+"/5");
+      await new Promise(function(r){ setTimeout(r,50); });
+      var gridResults=[], merged=[], mergedKeys={};
+      for(var gi=0;gi<gridStrategies.length;gi++){
+        var gs=gridStrategies[gi];
+        lastTestedGrid=gs.strategy && gs.strategy.grid ? JSON.parse(JSON.stringify(gs.strategy.grid)) : null; lastTestedRound=rounds;
+        var nr=runHuntDirect(gs.strategy); if(!nr || !nr.combos || !nr.combos.length) continue;
+        gridResults.push({ center:gs.center, strategy:gs.strategy, combos:nr.combos });
+        for(var cj=0;cj<nr.combos.length;cj++){ var cb=nr.combos[cj]; var ck=comboKey(cb.sl,cb.tp,cb.trail); if(!mergedKeys[ck]){ mergedKeys[ck]=true; merged.push(cb); } }
+      }
+      if(!merged.length){ stopReason="SEARCH Round "+rounds+": walang combos"; autoStatus="NO FINAL PASS FOUND"; break; }
+      var incomplete=null; for(var di=0;di<merged.length;di++){ if(!buildMetrics(merged[di]).complete){ incomplete=merged[di]; break; } }
+      if(incomplete){ stopReason="DATA INCOMPLETE — walang per-coin BUILD NetR para sa combo SL "+incomplete.sl+" / TP "+incomplete.tp+" / Trail "+String(incomplete.trail); autoStatus="DATA INCOMPLETE"; dataIncomplete=true; break; }
+      /* BUILD-only ranking + neighborhood — VALIDATE/ROBUSTNESS/FINAL, hindi binabasa dito */
+      var stabilityOrdered=stabilityRank(merged);
+      var iso=neighborhoodCheck(gridResults);
+      var eligible=merged.filter(function(cb){ return !iso[comboKey(cb.sl,cb.tp,cb.trail)]; });
+      var top3=top3Centers(eligible);
+      var bpCount=0; for(var bc=0;bc<merged.length;bc++){ if(buildMetrics(merged[bc]).buildPass) bpCount++; }
+      var rLine="SEARCH ROUND "+rounds+": combos "+merged.length+" (max "+(gridStrategies.length*9)+") | BUILD PASS "+bpCount+" | centers "+gridStrategies.length;
+      roundLines.push(rLine);
+      for(var si=0;si<top3.length;si++){ var sc=top3[si].cb; var sKey=comboKey(sc.sl,sc.tp,sc.trail); if(!shortlistKeys[sKey]){ shortlistKeys[sKey]=true; shortlist.push({ sl:sc.sl, tp:sc.tp, trail:sc.trail }); frozenCombos[sKey]=JSON.parse(JSON.stringify(sc)); } }
+      if(!top3.length){ stopReason="SEARCH Round "+rounds+": walang TOP 3 centers (lahat ISOLATED o walang combos)"; autoStatus="NO ELIGIBLE CANDIDATES"; break; }
+      var top1=top3[0].cb;
+      if(topKey(top1)===prevTop1Key) sameStreak++; else sameStreak=0;
+      prevTop1Key=topKey(top1);
+      if(sameStreak>=2){ stopReason="bagong TOP 1 same na sa lumang TOP 1, 2 beses sunod"; autoStatus="SAFETY STOP"; break; }
+      var nextCenterKeys=top3.map(function(t){ return comboKey(t.cb.sl,t.cb.tp,t.cb.trail); }).sort();
+      var usedSorted=centersUsedKeys.slice().sort();
+      if(JSON.stringify(nextCenterKeys)===JSON.stringify(usedSorted)){ stopReason="bagong grid same na sa lumang grid"; autoStatus="SAFETY STOP"; break; }
+      if(rounds>=5){ stopReason="max 5 rounds"; autoStatus="NO FINAL PASS FOUND"; break; }
+      roundCenters=top3.map(function(t){ return { sl:t.cb.sl, tp:t.cb.tp, trail:t.cb.trail }; });
+    }
+    /* ---------- 6. FREEZE -> saka lang VALIDATE + ROBUSTNESS screening ---------- */
+    if(dataIncomplete){ screenLines.push("SCREENING: ni-skip — DATA INCOMPLETE."); }
+    for(var fi=0;fi<shortlist.length && !dataIncomplete;fi++){
+      var cand=shortlist[fi]; var cKey=comboKey(cand.sl,cand.tp,cand.trail); var ccb=frozenCombos[cKey];
+      if(!ccb){ screenLines.push("SCREEN "+(fi+1)+": SL "+cand.sl+" / TP "+cand.tp+" / Trail "+String(cand.trail)+" — walang frozen combo."); continue; }
+      var sp=screenFinalPass(ccb); var bM=buildMetrics(ccb);
+      screenLines.push("SCREEN "+(fi+1)+": SL "+cand.sl+" / TP "+cand.tp+" / Trail "+String(cand.trail)+" | BUILD End Fund: "+fmtNum(bM.complete?bM.buildEndFund:0)+" | BUILD "+passCountOf(ccb,"BUILD")+"/5 "+(sp.buildPass?"PASS":"FAIL")+" | VALIDATE "+passCountOf(ccb,"VALIDATE")+"/5 "+(sp.validatePass?"PASS":"FAIL")+" | ROBUSTNESS "+passCountOf(ccb,"ROBUSTNESS")+"/5 "+(sp.robustnessPass?"PASS":"FAIL")+" | RUIN: "+(sp.ruin?"YES":"NO")+" | FINAL PASS: "+(sp.finalPass?"YES":"NO"));
+      if(sp.finalPass){ finalPassCount++; var befS=buildEndFundOf(ccb); if(befS!==null && (!bestPass || befS>buildEndFundOf(bestPass))) bestPass=ccb; }
+    }
+    var passStrategy=null;
+    if(dataIncomplete){ autoStatus="DATA INCOMPLETE"; }
+    else if(bestPass){
+      autoStatus="FINAL PASS FOUND"; stopReason=stopReason ? ("SEARCH: "+stopReason+" | SCREENING: FINAL PASS FOUND") : "FINAL PASS FOUND";
+      passStrategy=cloneStrategy(baseStrategy);
+      passStrategy.grid={ sl:[bestPass.sl,bestPass.sl,bestPass.sl], tp:[bestPass.tp,bestPass.tp,bestPass.tp], trail:[bestPass.trail,bestPass.trail,bestPass.trail] };
+    } else if(autoStatus==="RUNNING" || autoStatus==="NO FINAL PASS FOUND" || autoStatus==="SAFETY STOP"){
+      if(autoStatus==="RUNNING") autoStatus="NO FINAL PASS FOUND";
+      if(autoStatus==="NO FINAL PASS FOUND" && !stopReason) stopReason="SCREENING: walang FINAL PASS";
+      if(autoStatus==="NO FINAL PASS FOUND") stopReason=stopReason+" | SCREENING: walang FINAL PASS";
+    }
+    var sumLines=[];
+    sumLines.push(""); sumLines.push("AUTO RUN — BUILD-ONLY SEARCH + FREEZE + SCREENING — DONE"); sumLines.push("Test run ID: "+runId);
+    sumLines.push("Determinism hash: "+(lastDetHash||("FAIL — "+(lastDetError||"walang hash"))));
+    sumLines.push("AUTO RUN status: "+autoStatus+" | search rounds: "+rounds+" / 5 | stop: "+(stopReason||"(wala)"));
+    sumLines.push("SEARCH PHASE (BUILD lang):"); roundLines.forEach(function(l){ sumLines.push("  "+l); });
+    sumLines.push("FROZEN SHORTLIST ("+shortlist.length+" candidate(s)):");
+    shortlist.forEach(function(s){ sumLines.push("  SL "+s.sl+" / TP "+s.tp+" / Trail "+String(s.trail)); });
+    sumLines.push("SCREENING PHASE (VALIDATE / ROBUSTNESS, frozen candidates lang):"); screenLines.forEach(function(l){ sumLines.push("  "+l); });
+    if(bestPass){ sumLines.push("BEST FINAL PASS: SL "+bestPass.sl+" / TP "+bestPass.tp+" / Trail "+String(bestPass.trail)); sumLines.push("FINAL STRATEGY (memory lang, HINDI pa naka-save sa Strategy.json): "+JSON.stringify(passStrategy)); }
+    else if(dataIncomplete){ sumLines.push("DATA INCOMPLETE — hindi nag-screening."); sumLines.push("LAST TESTED GRID (hindi FINAL): "+(lastTestedGrid ? ("SEARCH Round "+lastTestedRound+" | "+JSON.stringify(lastTestedGrid)) : "(wala)")); }
+    else if(autoStatus==="NO ELIGIBLE CANDIDATES"){ sumLines.push("NO ELIGIBLE CANDIDATES — walang TOP 3 (lahat ISOLATED o walang combos)."); }
+    else { sumLines.push("NO FINAL PASS FOUND — walang frozen candidate na PASS sa BUILD + VALIDATE + ROBUSTNESS + !ruin."); sumLines.push("LAST TESTED GRID (hindi FINAL): "+(lastTestedGrid ? ("SEARCH Round "+lastTestedRound+" | "+JSON.stringify(lastTestedGrid)) : "(wala)")); }
+    /* FINAL = report lang, hindi kasama sa PASS — nasa ibaba lang ng summary, hindi binilang sa screenFinalPass */
+    lastAutoText=sumLines.join("\n");
+    setHunt(autoStatus==="FINAL PASS FOUND"?"pass":"idle","AUTO RUN TAPOS — "+autoStatus+" | rounds "+rounds+"/5");
+    return true;
+  } finally { huntBusy=false; autoRunning=false; }
+}
+
+/* ---------- FIX: WIRE-UP RETRY + OVERRIDE + TEXT FALLBACK ---------- */
+function pickEl(ids){
+  if(typeof document === "undefined") return null;
+  for(var i=0;i<ids.length;i++){ var el=document.getElementById(ids[i]); if(el) return el; }
+  return null;
+}
+function findBtnByText(needle){
+  if(typeof document === "undefined") return null;
+  try{
+    var btns = document.querySelectorAll("button");
+    for(var i=0;i<btns.length;i++){
+      var t = (btns[i].textContent || "").toUpperCase();
+      if(t.indexOf(needle) !== -1) return btns[i];
+    }
+  }catch(e){}
+  return null;
+}
+var _wireUpTried = 0, _wireUpTimer = null, _wireUpReadyLogged = false;
+function wireUp(){
+  huntBox = pickEl(["huntBox","HUNT_BOX","hunt-box","logsBox","LOGS_BOX","logs-box"]);
+  rightReportBox = pickEl(["rightReportBox","rightBox","RIGHT_BOX","right-report-box"]);
+  oneStatusLine = pickEl(["oneStatusLine","statusLine","STATUS_LINE","status-line","one-status-line"]);
+  btnCopyHunt = pickEl(["btnCopyHunt","copyHunt","btn-copy-hunt"]);
+  btnCopyHuntTop = pickEl(["btnCopyHuntTop","copyHuntTop","btn-copy-hunt-top"]);
+  // 1. ID muna, pag wala — TEXT fallback sa lahat ng <button>
+  var btnAuto = pickEl(["btnAutoRun","autoRunBtn","AUTO_RUN","btn-auto-run","auto-run","btnAuto","runAutoBtn"]);
+  if(!btnAuto) btnAuto = findBtnByText("AUTO RUN");
+  var btnPre = pickEl(["btnPreCheck","runPreCheckBtn","RUN_PRE_CHECK","btn-run-pre-check","preCheckBtn","btnPre","btnRunPre"]);
+  if(!btnPre) btnPre = findBtnByText("RUN PRE CHECK");
+  // 2. onclick = override — HINDI lang addEventListener, para ma-overwrite yung luma galing NewbuilderUI.js
+  if(btnAuto){
+    btnAuto.onclick = function(){
+      setHunt("idle","AUTO RUN TUMATAKBO... Round 1/5");
+      runAuto();
+    };
+  }
+  if(btnPre){
+    btnPre.onclick = function(){ runPre(); };
+  }
+  if(btnCopyHunt){
+    btnCopyHunt.onclick = function(){
+      var txt = (lastHuntText && lastHuntText.trim()) ? lastHuntText : lastAutoText;
+      try{ if(txt && navigator.clipboard) navigator.clipboard.writeText(txt); }catch(e){}
+    };
+  }
+  if(btnCopyHuntTop){
+    btnCopyHuntTop.onclick = function(){
+      var txt = (lastHuntText && lastHuntText.trim()) ? lastHuntText : lastAutoText;
+      try{ if(txt && navigator.clipboard) navigator.clipboard.writeText(txt); }catch(e){}
+    };
+  }
+  if(!_wireUpReadyLogged){ _wireUpReadyLogged = true; setHunt("idle","READY"); }
+}
+function wireUpRetry(){
+  // 3. Ulitin kada 500ms, hanggang 10 beses — kahit late mag-load yung HTML, makakabit pa rin
+  wireUp();
+  _wireUpTried = 1;
+  if(_wireUpTimer) clearInterval(_wireUpTimer);
+  _wireUpTimer = setInterval(function(){
+    _wireUpTried++;
+    wireUp();
+    if(_wireUpTried >= 10){ clearInterval(_wireUpTimer); _wireUpTimer = null; }
+  }, 500);
+}
+if(typeof window!=="undefined"){
+  window.DJTECH_NEWBUILDER = { runAuto:runAuto, runPre:runPre, screenFinalPass:screenFinalPass, buildMetrics:buildMetrics, stabilityRank:stabilityRank, neighborhoodCheck:neighborhoodCheck, top3Centers:top3Centers, buildMixGrid:buildMixGrid, mixQACheck:mixQACheck, runHuntDirect:runHuntDirect, wireUp:wireUp, wireUpRetry:wireUpRetry };
+  window.runAuto = window.runAuto || runAuto;
+  if(typeof document!=="undefined"){
+    if(document.readyState==="loading"){ document.addEventListener("DOMContentLoaded", wireUpRetry); }
+    else { wireUpRetry(); }
+  }
+}
+if(typeof module!=="undefined" && module.exports){
+  module.exports = { runAuto:runAuto, runPre:runPre, screenFinalPass:screenFinalPass, buildMetrics:buildMetrics, stabilityRank:stabilityRank, neighborhoodCheck:neighborhoodCheck, top3Centers:top3Centers, buildMixGrid:buildMixGrid, mixQACheck:mixQACheck, runHuntDirect:runHuntDirect };
+}
+// ============================================================
+// END FILE [3/8]: Newbuilder.js
+// ============================================================
+
+// ============================================================
+// START FILE [4/8]: NewbuilderUI.js
+// ============================================================
+// START FILE: Js/NewbuilderUI.js
+// PATH: C:\xampp\htdocs\djtech\newbuilder\Js\NewbuilderUI.js
+// BAGONG FILE — UI RENDER / REPORT LANG. Lipat lang mula Js/Newbuilder.js, WALANG binago sa logic.
+// Nilalaman: renderHuntResult, top1Metrics, top1ReportLines, buildReport, runOneDebug.
+// Dagdag UI helpers: hideWholeSection, hideExtraBoxes, setupBottomButtons, fixHeaderName, fixStaleHuntDescriptions, top2BoxLines, collectTradesFromHunt, runBuildBacktest, debugInput, showDebugResult, fmtNum, fmtMoney.
+// Umaasa sa globals: sa Js/Newbuilder.js (log, setHunt, setDebug, setReport, totalMonthsInfo, lastCandles, lastTrades, lastDetHash, lastDetError, lastHuntText, huntBox, rightReportBox, btnCopyHunt, btnCopyHuntTop, huntDoneResolver, HUNT_COINS, BUILD_FROM, BUILD_TO) + sa Js/AutoRun.js (buildEndFundOf, passCountOf, runHuntDirect, cloneStrategy) + sa Js/Newbuilder.js ulit (getDebug, getHunt, getCore, getConfig, updateDeterminismHash, runBuildBacktest via UI mismo). totalMonthsInfo, sa Js/Newbuilder.js talaga — may fallback pa rin sa baba para hindi ReferenceError.
+// LOAD ORDER: Js/AutoRun.js -> Js/NewbuilderUI.js -> Js/Newbuilder.js. Classic scripts, iisang global scope.
+"use strict";
+  function runOneDebug(name, fnName){ var dbg = getDebug(); if(!dbg){ setDebug("fail", "DEBUG: FAIL — DJTECH_DEBUG hindi naka-load"); dlog("DEBUG FAIL — " + name + ": DJTECH_DEBUG hindi naka-load. I-check ang <script src=\"Js/Debug.js\">."); return; } if(typeof dbg[fnName] !== "function"){ setDebug("fail", "DEBUG: FAIL — " + name + " function hindi nakita"); dlog("DEBUG FAIL — " + name + ": DJTECH_DEBUG." + fnName + " hindi function."); return; } if(!lastCandles || !lastCandles.length){ setDebug("fail", "DEBUG: FAIL — " + name + " walang data"); dlog("DEBUG FAIL — " + name + ": walang candles / data. Mag-PRE CHECK muna. Hindi PASS sa empty."); return; } if(!getCore()){ setDebug("fail", "DEBUG: FAIL — " + name + " walang Core"); dlog("DEBUG FAIL — " + name + ": walang DJTECH_CORE. FAIL, hindi PASS."); return; } try{ var input = debugInput(); var r = dbg[fnName](input); showDebugResult(name, r); }catch(e){ setDebug("fail", "DEBUG: FAIL — " + name + " error"); dlog("DEBUG FAIL — " + name + " error: " + (e && e.message ? e.message : e)); } }
+  function buildReport(){
+    var dbg = getDebug(); updateDeterminismHash();
+    if(!dbg){ setReport("fail", "REPORT: FAIL — DJTECH_DEBUG hindi naka-load"); reportBox.textContent = "REPORT FAIL\nDJTECH_DEBUG hindi naka-load. I-check ang <script src=\"Js/Debug.js\">.\nCore hash: (wala)\nConfig hash: (wala)\nData hash: (wala)\nDeterminism hash: FAIL — " + (lastDetError || "walang DJTECH_DEBUG") + "\nPASS / FAIL: FAIL\nFirst failing trade: DJTECH_DEBUG missing\nPer-coin summary: []\nMax DD: (wala)\nTrades / day: (wala)\nFinal Note: FAIL — walang DJTECH_DEBUG."; return; }
+    if(!lastTrades || !lastTrades.length){ log("BUILD REPORT — lastTrades 0, tumatawag muna ng BUILD backtest (SL 2 / TP 2 / Trail 1) bago mag-Report."); runBuildBacktest(); }
+    var fn = null; if(typeof dbg.buildReport === "function"){ fn = "buildReport"; } else if(typeof dbg.runDebug === "function"){ fn = "runDebug"; }
+    if(!fn){ setReport("fail", "REPORT: FAIL — buildReport / runDebug hindi nakita"); reportBox.textContent = "REPORT FAIL\nDJTECH_DEBUG.buildReport / runDebug hindi nakita.\nCore hash: (wala)\nConfig hash: (wala)\nData hash: (wala)\nDeterminism hash: FAIL — " + (lastDetError || "walang buildReport") + "\nPASS / FAIL: FAIL\nFirst failing trade: buildReport missing\nPer-coin summary: []\nMax DD: (wala)\nTrades / day: (wala)\nFinal Note: FAIL — walang buildReport."; return; }
+    if(!lastCandles || !lastCandles.length){ setReport("fail", "REPORT: FAIL — walang data"); reportBox.textContent = "REPORT FAIL\nWalang data para sa Debug Report.\nCore hash: (wala)\nConfig hash: (wala)\nData hash: (wala)\nDeterminism hash: " + (lastDetHash ? lastDetHash : ("FAIL — " + (lastDetError || "walang data"))) + "\nPASS / FAIL: FAIL\nFirst failing trade: walang data\nPer-coin summary: []\nMax DD: (wala)\nTrades / day: (wala)\nFinal Note: FAIL — Walang data para sa Debug Report. Huwag mag-PASS sa empty."; return; }
+    if(!getCore()){ setReport("fail", "REPORT: FAIL — walang Core"); reportBox.textContent = "REPORT FAIL\nWalang DJTECH_CORE. Walang tunay na Core hash.\nCore hash: (wala)\nConfig hash: (wala)\nData hash: (wala)\nDeterminism hash: FAIL — walang Core\nPASS / FAIL: FAIL\nFirst failing trade: walang Core\nPer-coin summary: []\nMax DD: (wala)\nTrades / day: (wala)\nFinal Note: FAIL — walang Core."; return; }
+    if(!lastDetHash){ setReport("fail", "REPORT: FAIL — walang Determinism hash"); reportBox.textContent = "REPORT FAIL\nWalang Determinism hash.\nCore hash: (wala)\nConfig hash: (wala)\nData hash: (wala)\nDeterminism hash: FAIL — " + (lastDetError || "walang hash function") + "\nPASS / FAIL: FAIL\nFirst failing trade: walang Determinism hash\nPer-coin summary: []\nMax DD: (wala)\nTrades / day: (wala)\nFinal Note: FAIL — walang Determinism hash. Hindi blank, hindi PASS."; return; }
+    try{ var input = debugInput(); var r = dbg[fn](input); if(!r || typeof r !== "object"){ setReport("fail", "REPORT: FAIL — walang balik"); reportBox.textContent = "REPORT FAIL\nDJTECH_DEBUG." + fn + " walang balik.\nCore hash: (wala)\nConfig hash: (wala)\nData hash: (wala)\nDeterminism hash: " + (lastDetHash || ("FAIL — " + lastDetError)) + "\nPASS / FAIL: FAIL\nFirst failing trade: walang balik\nPer-coin summary: []\nMax DD: (wala)\nTrades / day: (wala)\nFinal Note: FAIL — walang balik."; return; } var pass = r.pass === true; if(pass){ setReport("pass", "REPORT: PASS"); } else { setReport("fail", "REPORT: FAIL"); } var lines = []; lines.push("REPORT " + (pass ? "PASS" : "FAIL")); lines.push("Core hash: " + (r.core_hash !== undefined && r.core_hash !== null ? r.core_hash : "(wala)")); lines.push("Config hash: " + (r.config_hash !== undefined && r.config_hash !== null ? r.config_hash : "(wala)")); lines.push("Data hash: " + (r.data_hash !== undefined && r.data_hash !== null ? r.data_hash : "(wala)")); lines.push("Determinism hash: " + (lastDetHash || ("FAIL — " + (lastDetError || "walang hash")))); lines.push("PASS / FAIL: " + (pass ? "PASS" : "FAIL")); lines.push("First failing trade: " + JSON.stringify(r.first_failing_trade || null)); lines.push("Per-coin summary: " + JSON.stringify(r.per_coin_summary || r.per_coin || [])); lines.push("Max DD: " + (r.max_dd !== undefined ? r.max_dd : (r.maxDD !== undefined ? r.maxDD : "(wala)"))); lines.push("Trades / day: " + (r.trades_per_day !== undefined && r.trades_per_day !== null ? r.trades_per_day : "(wala)")); lines.push("Trades: " + (r.trades !== undefined ? r.trades : lastTrades.length)); lines.push("Candles: " + (r.candles !== undefined ? r.candles : (lastCandles ? lastCandles.length : 0))); lines.push("Errors: " + JSON.stringify(r.errors || [])); lines.push("Final Note: " + (r.final_note || r.finalNote || (pass ? "PASS" : "FAIL"))); lines.push("Full: " + JSON.stringify(r)); reportBox.textContent = lines.join("\n"); dlog("REPORT " + (pass ? "PASS" : "FAIL") + " — core=" + r.core_hash + " config=" + r.config_hash + " data=" + r.data_hash + " determinism=" + lastDetHash); }catch(e){ setReport("fail", "REPORT: FAIL — error"); reportBox.textContent = "REPORT FAIL\nError: " + (e && e.message ? e.message : e) + "\nCore hash: (wala)\nConfig hash: (wala)\nData hash: (wala)\nDeterminism hash: " + (lastDetHash || ("FAIL — " + lastDetError)) + "\nPASS / FAIL: FAIL\nFirst failing trade: error\nPer-coin summary: []\nMax DD: (wala)\nTrades / day: (wala)\nFinal Note: FAIL — error."; }
+  }
+  function top1Metrics(cb){
+    var bPC = passCountOf(cb, "BUILD");
+    var vPC = passCountOf(cb, "VALIDATE");
+    var rPC = passCountOf(cb, "ROBUSTNESS");
+    var totalPC = bPC + vPC + rPC;
+    var ruin = false;
+    if(cb && (cb.ruin === true || cb.RUIN === true)) ruin = true;
+    if(cb && cb.perPeriod){ var _rp = ["BUILD", "VALIDATE", "ROBUSTNESS"]; for(var _ri = 0; _ri < _rp.length; _ri++){ var _pp = cb.perPeriod[_rp[_ri]]; if(_pp && _pp.ruin === true) ruin = true; } }
+    var quality = ruin ? 0 : Math.round((totalPC / 15) * 100);
+    var monthsInfo = (typeof totalMonthsInfo === "function") ? totalMonthsInfo() : { months: 59, years: 4.91, monthsStr: "59.0", yearsStr: "4.91" }; // BLOCKER 2 FIX: fallback, hindi ReferenceError kung sakaling hindi naka-load
+    var months = (monthsInfo && monthsInfo.months) ? monthsInfo.months : 59;
+    var netPnl = null;
+    if(cb && typeof cb.pnlPesos === "number" && isFinite(cb.pnlPesos)) netPnl = cb.pnlPesos;
+    else if(cb && typeof cb.netPesos === "number" && isFinite(cb.netPesos)) netPnl = cb.netPesos;
+    var monthlyIncome = (netPnl !== null && months > 0) ? (netPnl / months) : null;
+    var totalTrades = null;
+    if(cb && typeof cb.Trades === "number" && isFinite(cb.Trades)) totalTrades = cb.Trades;
+    else if(cb && cb.perPeriod){ var tSum = 0, tOk = true; var _tp = ["BUILD", "VALIDATE", "ROBUSTNESS"]; for(var _ti = 0; _ti < _tp.length; _ti++){ var _pp3 = cb.perPeriod[_tp[_ti]]; if(_pp3 && typeof _pp3.Trades === "number" && isFinite(_pp3.Trades)){ tSum += _pp3.Trades; } else { tOk = false; break; } } if(tOk) totalTrades = tSum; }
+    var monthlyTrade = (totalTrades !== null && months > 0) ? (totalTrades / months) : null;
+    var wins = null;
+    if(cb && typeof cb.Wins === "number" && isFinite(cb.Wins)) wins = cb.Wins;
+    else if(cb && cb.perPeriod){ var wSum = 0, wOk = true; var _wp = ["BUILD", "VALIDATE", "ROBUSTNESS"]; for(var _wi = 0; _wi < _wp.length; _wi++){ var _pp4 = cb.perPeriod[_wp[_wi]]; if(_pp4 && typeof _pp4.Wins === "number" && isFinite(_pp4.Wins)){ wSum += _pp4.Wins; } else { wOk = false; break; } } if(wOk) wins = wSum; }
+    var wr = null;
+    if(wins !== null && totalTrades !== null && totalTrades > 0) wr = (wins / totalTrades) * 100;
+    else if(cb && typeof cb.winRate === "number" && isFinite(cb.winRate)) wr = cb.winRate;
+    else if(cb && cb.perPeriod && cb.perPeriod.BUILD && typeof cb.perPeriod.BUILD.winRate === "number" && isFinite(cb.perPeriod.BUILD.winRate)) wr = cb.perPeriod.BUILD.winRate;
+    var loose = null;
+    if(cb && typeof cb.longestLooseStrike === "number" && isFinite(cb.longestLooseStrike)) loose = cb.longestLooseStrike;
+    else if(cb && typeof cb.longestLosing === "number" && isFinite(cb.longestLosing)) loose = cb.longestLosing;
+    else if(cb && cb.perPeriod && cb.perPeriod.BUILD && typeof cb.perPeriod.BUILD.longestLooseStrike === "number" && isFinite(cb.perPeriod.BUILD.longestLooseStrike)) loose = cb.perPeriod.BUILD.longestLooseStrike;
+    else if(cb && typeof cb.reportLine === "string"){ var _lm = cb.reportLine.match(/Longest Loose Strike:\s*(\d+)/); if(_lm) loose = parseInt(_lm[1], 10); }
+    return { bPC: bPC, vPC: vPC, rPC: rPC, totalPC: totalPC, ruin: ruin, quality: quality, netPnl: netPnl, monthlyIncome: monthlyIncome, totalTrades: totalTrades, monthlyTrade: monthlyTrade, wr: wr, loose: loose, months: months };
+  }
+  function top1ReportLines(cb){
+    var m = top1Metrics(cb);
+    var trailStr = (cb.trail === null || cb.trail === undefined) ? "null" : String(cb.trail);
+    var header = "TOP 1 — SL " + cb.sl + " / TP " + cb.tp + " / Trail " + trailStr;
+    var miStr = (m.monthlyIncome !== null) ? ((m.monthlyIncome > 0 ? "+" : "") + fmtMoney(m.monthlyIncome) + " / mo (less lahat)") : "(wala)";
+    var mtStr = (m.monthlyTrade !== null) ? (m.monthlyTrade.toFixed(1) + " / mo") : "(wala)";
+    var wrStr = (m.wr !== null) ? (Math.round(m.wr) + "%") : "(wala)";
+    var looseStr = (m.loose !== null) ? String(m.loose) : "(wala)";
+    var oneLiner = "TOP 1: Quality " + m.quality + "% (" + m.totalPC + "/15) | Monthly Income " + miStr + " | Monthly Trade " + mtStr + " | WR " + wrStr + " | Loose Strike " + looseStr;
+    var L = [];
+    L.push(header);
+    L.push(oneLiner);
+    L.push("");
+    L.push("Quality %: " + m.quality + "% (" + m.totalPC + "/15) | BUILD " + m.bPC + "/5 | VALIDATE " + m.vPC + "/5 | ROBUSTNESS " + m.rPC + "/5 | RUIN: " + (m.ruin ? "YES" : "NO"));
+    L.push("Monthly Income (less lahat): " + ((m.monthlyIncome !== null) ? ((m.monthlyIncome > 0 ? "+" : "") + fmtMoney(m.monthlyIncome) + " / month") : "(wala)"));
+    L.push("Monthly Trade: " + ((m.monthlyTrade !== null) ? (m.monthlyTrade.toFixed(1) + " / month") : "(wala)"));
+    L.push("WR: " + wrStr);
+    L.push("Loose Strike: " + looseStr);
+    return L;
+  }
+  function renderHuntResult(r){
+    updateDeterminismHash();
+    var detStr = lastDetHash ? lastDetHash : ("FAIL — " + (lastDetError || "walang hash"));
+    var combos = r.combos || [];
+    var lines = [];
+    lines.push("HUNT: " + (r.pass ? "PASS" : "FAIL"));
+    lines.push("Determinism hash: " + detStr);
+    lines.push("Combos: " + (r.combo_count !== undefined ? r.combo_count : combos.length) + ", Coins: " + HUNT_COINS.join(", "));
+    lines.push("Candles: " + (r.candles !== undefined ? r.candles : (lastCandles ? lastCandles.length : 0)) + ", Candles M30: " + (r.candles_m30 !== undefined ? r.candles_m30 : "(wala)"));
+    window.DJTECH_DB_M30 = r.candles_m30;
+    lines.push("Errors: " + JSON.stringify(r.errors || []));
+    function perStr(cb, pkey){
+      var pp = cb.perPeriod ? cb.perPeriod[pkey] : null;
+      if(!pp) return pkey + " (wala)";
+      var net = 0;
+      for(var qi = 0; qi < HUNT_COINS.length; qi++){ var m = pp[HUNT_COINS[qi]]; if(!m) continue; net += (m.NetR || 0); }
+      return pkey + " NetR " + fmtNum(net) + " / passCount " + (pp.passCount !== undefined ? pp.passCount : "?") + "/5";
+    }
+    for(var ci = 0; ci < combos.length; ci++){
+      var cb = combos[ci];
+      var bPP = cb && cb.perPeriod ? cb.perPeriod.BUILD : null;
+      var bRL = bPP && typeof bPP.reportLine === "string" && bPP.reportLine ? bPP.reportLine : null;
+      if(bRL){
+        lines.push(bRL);
+        if(cb && typeof cb.reportLine === "string" && cb.reportLine){
+          var mi = cb.reportLine.indexOf("Months:");
+          if(mi >= 0){ lines.push(cb.reportLine.slice(mi)); }
+        }
+      } else {
+        var trailStr = (cb.trail === null || cb.trail === undefined) ? "null" : String(cb.trail);
+        lines.push("COMBO " + (ci + 1) + " | SL " + cb.sl + " | TP " + cb.tp + " | Trail " + trailStr + " | BUILD End Fund: " + fmtNum(buildEndFundOf(cb)) + " | " + perStr(cb, "BUILD") + " | " + perStr(cb, "VALIDATE") + " | " + perStr(cb, "ROBUSTNESS") + " | " + perStr(cb, "FINAL") + " | BUILD TOTAL Trades " + (cb.Trades !== undefined ? cb.Trades : "?") + " / NetR " + fmtNum(cb.NetR) + " / PF " + fmtNum(cb.PF) + " / MaxDD " + fmtNum(cb.MaxDD) + " | " + (cb.pass ? "PASS" : "FAIL"));
+      }
+    }
+    var top10List = combos.filter(function(c){ return (c.Trades || 0) >= 50; }).slice().sort(function(x, y){ var ex = buildEndFundOf(x), ey = buildEndFundOf(y); return (ey === null ? 0 : ey) - (ex === null ? 0 : ex); }).slice(0, 10);
+    if(top10List.length){
+      lines.push("");
+      lines.push("TOP 10 by BUILD End Fund:");
+      for(var ti = 0; ti < top10List.length; ti++){
+        var top = top10List[ti];
+        var tBPP = top && top.perPeriod ? top.perPeriod.BUILD : null;
+        var tBRL = tBPP && typeof tBPP.reportLine === "string" && tBPP.reportLine ? tBPP.reportLine : null;
+        if(tBRL){
+          lines.push("TOP " + (ti + 1) + " | " + tBRL);
+        } else if(top){
+          var tTrail = (top.trail === null || top.trail === undefined) ? "null" : String(top.trail);
+          lines.push("TOP " + (ti + 1) + " | SL " + top.sl + " / TP " + top.tp + " / Trail " + tTrail + " | BUILD End Fund: " + fmtNum(buildEndFundOf(top)) + " | " + (top.pass ? "PASS" : "FAIL"));
+        }
+      }
+    }
+    var passing = [];
+    for(var bi = 0; bi < combos.length; bi++){ if(combos[bi].pass) passing.push(combos[bi]); }
+    passing.sort(function(a, b){ var ea = buildEndFundOf(a), eb = buildEndFundOf(b); return (eb === null ? 0 : eb) - (ea === null ? 0 : ea); }); // BLOCKER 3 FIX: iisang sort lang — TOP 10 at BEST COMBO / passing, parehong by BUILD End Fund, hindi NetR
+    if(passing.length){
+      var best = passing[0];
+      var bTrail = (best.trail === null || best.trail === undefined) ? "null" : String(best.trail);
+      lines.push("BEST COMBO: SL " + best.sl + " / TP " + best.tp + " / Trail " + bTrail + " — Trades " + best.Trades + " / NetR " + fmtNum(best.NetR) + " / PF " + fmtNum(best.PF) + " / MaxDD " + fmtNum(best.MaxDD));
+      lines.push("CLOSEST COMBO: Best na rin (may passing combo), hindi na inulit.");
+    } else {
+      lines.push("BEST COMBO: WALA");
+      if(r.closestCombo){
+        var cc = r.closestCombo;
+        var ccTrail = (cc.trail === null || cc.trail === undefined) ? "null" : String(cc.trail);
+        var cpt = 0;
+        if(cc.perPeriod){ var keys = ["BUILD", "VALIDATE", "ROBUSTNESS"]; for(var ki = 0; ki < keys.length; ki++){ var pp2 = cc.perPeriod[keys[ki]]; if(pp2 && pp2.passCount !== undefined) cpt += pp2.passCount; } }
+        lines.push("CLOSEST COMBO: SL " + cc.sl + " / TP " + cc.tp + " / Trail " + ccTrail + " — coinPassTotal " + cpt + " / 15 — NetR " + fmtNum(cc.NetR) + " / PF " + fmtNum(cc.PF) + " / MaxDD " + fmtNum(cc.MaxDD));
+      } else if(combos.length){
+        var cc2 = combos[0];
+        for(var cci = 1; cci < combos.length; cci++){ if((combos[cci].NetR || 0) > (cc2.NetR || 0)) cc2 = combos[cci]; }
+        var cc2Trail = (cc2.trail === null || cc2.trail === undefined) ? "null" : String(cc2.trail);
+        var cpt2 = 0;
+        if(cc2.perPeriod){ var keys2 = ["BUILD", "VALIDATE", "ROBUSTNESS"]; for(var ki2 = 0; ki2 < keys2.length; ki2++){ var pp2b = cc2.perPeriod[keys2[ki2]]; if(pp2b && pp2b.passCount !== undefined) cpt2 += pp2b.passCount; } }
+        var cc2Idx = combos.indexOf(cc2) + 1;
+        lines.push("CLOSEST COMBO: SL " + cc2.sl + " / TP " + cc2.tp + " / Trail " + cc2Trail + " — coinPassTotal " + cpt2 + " / 15 — NetR " + fmtNum(cc2.NetR) + " / PF " + fmtNum(cc2.PF) + " / MaxDD " + fmtNum(cc2.MaxDD) + " (COMBO " + cc2Idx + ", computed dito — walang closestCombo galing kay Hunt)");
+      } else {
+        lines.push("CLOSEST COMBO: WALA");
+      }
+    }
+    lines.push("PASSING: " + passing.length + " / " + combos.length);
+    if(passing.length){ setHunt("pass", "HUNT: PASS — may " + passing.length + " passing combo(s)"); }
+    else { setHunt("fail", "HUNT: FAIL — walang passing combo (pero " + combos.length + " combos na-render)"); }
+    lastHuntText = lines.join("\n");
+    if(top10List.length && top10List[0]){ huntBox.textContent = top1ReportLines(top10List[0]).join("\n"); }
+    else { huntBox.textContent = lines.join("\n"); }
+    if(rightReportBox){
+      var rLines = [];
+      if(top10List.length && top10List[0]){ var top1Sum = top1ReportLines(top10List[0]); rLines.push(top1Sum[0]); rLines.push(top1Sum[1]); }
+      else { rLines.push("TOP 1 — (wala)"); rLines.push("(walang TOP 1 — walang combo na Trades >= 50)"); }
+      rightReportBox.textContent = rLines.join("\n");
+    }
+    if(huntDoneResolver){ var _res = huntDoneResolver; huntDoneResolver = null; _res(true); }
+    if(btnCopyHunt && combos.length){ btnCopyHunt.disabled = false; } if(btnCopyHuntTop && combos.length){ btnCopyHuntTop.disabled = false; }
+  }
+  function hideWholeSection(el){
+    if(!el) return;
+    try{
+      var keep = [logEl, huntBox, rightReportBox, oneStatusLine, fromInput, toInput, coinSelect, btnPre, btnRun, btnHunt, btnAutoRun, btnCopyHunt, btnCopyHuntTop, btnClear];
+      var child = el;
+      var node = el.parentNode;
+      var guard = 0;
+      while(node && node !== document.body && node !== document.documentElement && guard < 12){
+        guard++;
+        var holdsKeep = false;
+        for(var ki = 0; ki < keep.length; ki++){
+          var k = keep[ki];
+          if(k && node !== k && node.contains && node.contains(k)){ holdsKeep = true; break; }
+        }
+        if(holdsKeep) break;
+        var tag = "";
+        try{ tag = (node.tagName || "").toUpperCase(); }catch(e){}
+        var cls = "";
+        try{ cls = (typeof node.className === "string") ? node.className.toLowerCase() : ""; }catch(e){}
+        var looksSection = (tag === "SECTION") || (cls.indexOf("section") >= 0) || (cls.indexOf("card") >= 0) || (cls.indexOf("panel") >= 0) || (cls.indexOf("group") >= 0);
+        if(looksSection){ child = node; break; }
+        child = node;
+        node = node.parentNode;
+      }
+      if(child) child.style.display = "none";
+      el.style.display = "none";
+    }catch(e){}
+  }
+  function hideExtraBoxes(){
+    try{
+      if(debugLogEl) debugLogEl.style.display = "none";
+      if(reportBox) reportBox.style.display = "none";
+      if(detBox) detBox.style.display = "none";
+      // WARNING FIX: HUWAG tawagin hideWholeSection dito — pwedeng madamay yung parent section / TAB CONTAINER (LOGS / HUNT LOG / CONTROL / DB). Yung 3 box lang mismo ang itago, hindi yung section nila.
+      if(debugStatus) debugStatus.style.display = "none";
+      if(reportStatus) reportStatus.style.display = "none";
+      if(detStatus) detStatus.style.display = "none";
+      if(preStatus) preStatus.style.display = "none";
+      if(huntStatus) huntStatus.style.display = "none";
+      var hp = document.getElementById("huntProgress"); if(hp) hp.style.display = "none";
+      var hp2 = document.querySelector(".hunt-progress"); if(hp2) hp2.style.display = "none";
+    }catch(e){}
+  }
+  function setupBottomButtons(){
+    // LATEST SPEC: TOP ROW stays TOP ROW — huwag ilipat sa bottom bar. Label lang yung inaayos dito.
+    // (v8 bottom-bar relocation, tinanggal — btnCopyHuntTop, sa TOP ROW: PRE CHECK | AUTO RUN | RUN | COPY HUNT REPORT | CLEAR LOG.)
+    // BLOCKER 1 FIX: HUWAG i-hide yung .btn-bar-bottom — 8 bottom buttons, dapat visible lagi. Label lang ang ayusin dito.
+    try{
+      var defs = [
+        [btnPre, "PRE", "pre check"],
+        [btnRun, "RUN", "build backtest"],
+        [btnAutoRun, "AUTO", "auto search"],
+        [btnCopyHuntTop, "COPY", "copy hunt"],
+        [btnCopyHunt, "COPY", "copy hunt"],
+        [btnClear, "CLEAR", "clear log"],
+        [btnDetHash, "HASH", "check hash"],
+        [btnHunt, "HUNT", "run hunt"]
+      ];
+      for(var i = 0; i < defs.length; i++){
+        var btn = defs[i][0];
+        if(!btn) continue;
+        var wrap = null;
+        if(btn.parentNode && btn.parentNode.className === "btn-wrap") wrap = btn.parentNode;
+        else continue;
+        var label = wrap.querySelector(".btn-label");
+        if(label) label.textContent = defs[i][2];
+      }
+    }catch(e){}
+  }
+  function fixHeaderName(){
+    try{
+      var keepEls = [logEl, huntBox, rightReportBox, oneStatusLine, fromInput, toInput, coinSelect, btnPre, btnRun, btnAutoRun, btnCopyHuntTop, btnCopyHunt, btnClear, btnDetHash, btnHunt];
+      function containsKeep(el){
+        for(var i = 0; i < keepEls.length; i++){ var k = keepEls[i]; if(k && el !== k && el.contains && el.contains(k)) return true; }
+        return false;
+      }
+      function isVisible(el){
+        var n = el;
+        while(n && n !== document){
+          var cs = null; try{ cs = window.getComputedStyle(n); }catch(e){}
+          if(cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+          n = n.parentNode;
+        }
+        return true;
+      }
+      var all = document.querySelectorAll("body *");
+      var best = null, bestLen = 1e9;
+      for(var i = 0; i < all.length; i++){
+        var el = all[i];
+        var txt = (el.textContent || "").trim();
+        if(txt.length >= bestLen) continue;
+        if(/2\s*[—\-]\s*PRE CHECK/i.test(txt) && /muna bago mag-run/i.test(txt)){
+          if(!isVisible(el)) continue;
+          if(containsKeep(el)) continue;
+          best = el; bestLen = txt.length;
+        }
+      }
+      if(best) best.textContent = "DJTECH NEWBUILDER VX";
+      var best2 = null, bestLen2 = 1e9;
+      for(var j = 0; j < all.length; j++){
+        var el2 = all[j];
+        var txt2 = (el2.textContent || "").trim();
+        if(txt2.length >= bestLen2) continue;
+        if(txt2.indexOf("Walang run pag walang PRE") >= 0){
+          if(!isVisible(el2)) continue;
+          if(containsKeep(el2)) continue;
+          best2 = el2; bestLen2 = txt2.length;
+        }
+      }
+      if(best2) best2.style.display = "none";
+      else {
+        for(var k = 0; k < all.length; k++){
+          var cont = all[k];
+          if((cont.textContent || "").indexOf("Walang run pag walang PRE") < 0) continue;
+          if(!isVisible(cont)) continue;
+          for(var c = 0; c < cont.childNodes.length; c++){
+            var ch = cont.childNodes[c];
+            if(ch.nodeType !== 1) continue;
+            if((ch.textContent || "").indexOf("Walang run pag walang PRE") >= 0 && !containsKeep(ch)){ ch.style.display = "none"; break; }
+          }
+          break;
+        }
+      }
+      var heads = document.querySelectorAll("h1,h2,h3,h4,h5,h6,legend");
+      for(var h = 0; h < heads.length; h++){
+        var hd = heads[h];
+        if(!isVisible(hd)) continue;
+        if(containsKeep(hd)) continue;
+        var ht = (hd.textContent || "").trim();
+        if(ht === "DJTECH NEWBUILDER VX") continue;
+        var m = ht.match(/^\d+\s*[—\-]\s*(.+)$/);
+        if(!m) continue;
+        var name = m[1].split(/\s+(muna|bago|pag|para|kung|kapag)\b/i)[0].trim();
+        name = name.split(/\s+[—\-]\s+/)[0].trim();
+        if(/^PRE CHECK/i.test(name)) name = "DJTECH NEWBUILDER VX";
+        if(name && name !== ht && name.length >= 2) hd.textContent = name;
+      }
+    }catch(e){}
+  }
+  function fixStaleHuntDescriptions(){
+    try{
+      if(!document.body) return;
+      var fixed = 0;
+      var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
+      var node;
+      while((node = walker.nextNode())){
+        var v = node.nodeValue;
+        if(v && v.indexOf("27 combos") >= 0 && v.toUpperCase().indexOf("HUNT") >= 0 && v.toUpperCase().indexOf("MIX") < 0){
+          node.nodeValue = v.split("27 combos").join("9 (BASE_GRID)");
+          fixed++;
+        }
+      }
+      if(fixed){ log("FIX 5 — stale '27 combos' description, naayos: " + fixed + " text node(s) -> '9 (BASE_GRID)'."); }
+    }catch(e){ log("FIX 5 — stale description fix, hindi tumakbo: " + (e && e.message ? e.message : e)); }
+  }
+  function top2BoxLines(cb, rank, monthsInfo){
+    var pp = cb && cb.perPeriod ? cb.perPeriod.BUILD : null;
+    var b = pp || {};
+    function num(v){ return (typeof v === "number" && isFinite(v)) ? v : null; }
+    function signed(v, dec){ if(v === null) return "(wala)"; var s = v.toFixed(dec !== undefined ? dec : 2); return (v > 0 ? "+" : "") + s; }
+    var trades = num(b.Trades) !== null ? num(b.Trades) : num(cb.Trades);
+    var netR = num(b.NetR) !== null ? num(b.NetR) : num(cb.NetR);
+    var pf = num(b.PF) !== null ? num(b.PF) : num(cb.PF);
+    var maxdd = num(b.MaxDD) !== null ? num(b.MaxDD) : num(cb.MaxDD);
+    if(maxdd !== null) maxdd = Math.abs(maxdd);
+    var maxddP = num(b.maxDDPesos);
+    if(maxddP !== null) maxddP = Math.abs(maxddP);
+    var endFund = buildEndFundOf(cb);
+    var eqStart = num(b.equityStart);
+    var pnlP = num(b.netPesos) !== null ? num(b.netPesos) : ((endFund !== null && eqStart !== null) ? (endFund - eqStart) : null);
+    var ruin = (typeof b.ruin === "boolean") ? b.ruin : ((typeof cb.ruin === "boolean") ? cb.ruin : null);
+    var wr = num(b.winRate);
+    if(wr === null && num(b.Wins) !== null && trades !== null && trades > 0){ wr = (num(b.Wins) / trades) * 100; }
+    if(wr === null) wr = num(cb.winRate);
+    var gp = num(b.GrossPanalo) !== null ? num(b.GrossPanalo) : num(cb.GrossPanalo);
+    var gl = num(b.GrossTalo) !== null ? num(b.GrossTalo) : num(cb.GrossTalo);
+    if((gp === null || gl === null) && netR !== null && pf !== null){
+      if(pf > 1 && netR > 0){ gl = netR / (pf - 1); gp = netR + gl; }
+      else if(pf === 0){ gp = 0; gl = -netR; }
+    }
+    var gpAbs = (gp !== null) ? Math.abs(gp) : null;
+    var glAbs = (gl !== null) ? Math.abs(gl) : null;
+    var gpP = num(b.grossWinPesos);
+    if(gpP !== null) gpP = Math.abs(gpP);
+    var glP = num(b.grossLossPesos);
+    if(glP !== null) glP = Math.abs(glP);
+    var avgMonthly = (trades !== null && monthsInfo && monthsInfo.months > 0) ? (trades / monthsInfo.months) : null;
+    var trailStr = (cb.trail === null || cb.trail === undefined) ? "null" : String(cb.trail);
+    var W = 50;
+    function rep2(ch, n){ var s = ""; for(var i = 0; i < n; i++){ s += ch; } return s; }
+    function padBox(s, w){ s = String(s); if(s.length > w) s = s.slice(0, w); while(s.length < w){ s += " "; } return s; }
+    function row(label){ return "║ " + padBox(label, W - 4) + " ║"; }
+    var L = [];
+    L.push("╔" + rep2("═", W - 2) + "╗");
+    L.push(row("TOP " + rank + " — SL " + cb.sl + " / TP " + cb.tp + " / Trail " + trailStr));
+    L.push("╠" + rep2("═", W - 2) + "╣");
+    L.push(row("WR: " + (wr !== null ? wr.toFixed(2) + "%" : "(wala)")));
+    L.push(row("NET: " + (netR !== null ? signed(netR, 2) + " R" : "(wala)")));
+    L.push(row("GROSS Panalo: " + (gpAbs !== null ? signed(gpAbs, 2) + " R" + (gpP !== null ? " (" + fmtMoney(gpP) + ")" : "") : "(wala)")));
+    L.push(row("GROSS Talo: " + (glAbs !== null ? signed(-glAbs, 2) + " R" + (glP !== null ? " (" + fmtMoney(-glP) + ")" : "") : "(wala)")));
+    L.push(row("PF: " + (pf !== null ? pf.toFixed(2) : "(wala)")));
+    L.push(row("MaxDD: " + (maxdd !== null ? maxdd.toFixed(2) + " R" + (maxddP !== null ? " (" + fmtMoney(maxddP) + ")" : "") : "(wala)")));
+    L.push(row("End Fund: " + (endFund !== null ? fmtMoney(endFund) : "(wala)") + " | PnL: " + (pnlP !== null ? signed(pnlP, 2) : "(wala)")));
+    L.push(row("RUIN: " + (ruin === null ? "(wala)" : (ruin ? "YES" : "NO"))));
+    L.push(row("Avg monthly trade: " + (avgMonthly !== null ? avgMonthly.toFixed(2) : "(wala)")));
+    L.push("╚" + rep2("═", W - 2) + "╝");
+    return L;
+  }
+  function collectTradesFromHunt(r){
+    if(!r || typeof r !== "object") return [];
+    var combos = r.combos || r.results || [];
+    if(Array.isArray(combos) && combos.length){
+      var target = null;
+      for(var ci = 0; ci < combos.length; ci++){
+        var cb = combos[ci];
+        if(!cb || typeof cb !== "object") continue;
+        var sl = (cb.sl !== undefined ? cb.sl : cb.SL);
+        var tp = (cb.tp !== undefined ? cb.tp : cb.TP);
+        var tr = (cb.trail !== undefined ? cb.trail : cb.Trail);
+        if(sl === 2 && tp === 2 && tr === 1){ target = cb; break; }
+      }
+      if(target){
+        if(Array.isArray(target.trades) && target.trades.length) return target.trades;
+        var pp = target.perPeriod ? (target.perPeriod.BUILD || target.perPeriod.build) : null;
+        if(pp){
+          if(Array.isArray(pp.trades) && pp.trades.length) return pp.trades;
+          var out = [];
+          for(var k in pp){ if(Object.prototype.hasOwnProperty.call(pp, k) && pp[k] && Array.isArray(pp[k].trades)) out = out.concat(pp[k].trades); }
+          if(out.length) return out;
+        }
+        return [];
+      }
+      if(combos.length > 1){ return []; }
+      if(Array.isArray(combos[0].trades) && combos[0].trades.length) return combos[0].trades;
+    }
+    if(Array.isArray(r.trades) && r.trades.length) return r.trades;
+    if(Array.isArray(r.allTrades) && r.allTrades.length) return r.allTrades;
+    if(Array.isArray(r.buildTrades) && r.buildTrades.length) return r.buildTrades;
+    return [];
+  }
+  function runBuildBacktest(){
+    var hunt = getHunt();
+    if(!hunt || typeof hunt.runHunt !== "function"){ log("BUILD BACKTEST FAIL — DJTECH_HUNT.runHunt hindi nakita. lastTrades mananatiling []."); return []; }
+    if(!prePassed || !lastCandles || !lastCandles.length || !lastStrategy){ log("BUILD BACKTEST FAIL — walang PRE / candles / strategy. Mag-RUN PRE CHECK muna."); return []; }
+    try{
+      log("BUILD BACKTEST — runHuntDirect lang (iisang HUNT path, cloned inputs, sa AutoRun.js). Tatakbo yung Strategy.json grid, pero 1 combo lang kukunin: SL 2 / TP 2 / Trail 1, BUILD 2022-01-01 to 2024-12-31, 5 coins. Hindi to HUNT — hindi sumusulat sa HUNT box / lastHuntResult.");
+      var r = runHuntDirect(cloneStrategy(lastStrategy));
+      var trades = collectTradesFromHunt(r);
+      if(!trades.length){
+        var core = getCore();
+        if(core && typeof core.runOne === "function"){
+          log("BUILD BACKTEST — Hunt summary-only (walang trades), fallback sa DJTECH_CORE.runOne per coin (SL 2 / TP 2 / Trail 1).");
+          for(var qi = 0; qi < HUNT_COINS.length; qi++){
+            try{
+              var coinCandles = lastCandles.filter(function(c){ return (c.coin || c.symbol) === HUNT_COINS[qi]; });
+              var cr = core.runOne({ candles: coinCandles, strategy: cloneStrategy(lastStrategy), config: lastConfig, coin: HUNT_COINS[qi], sl: 2, tp: 2, trail: 1, from: BUILD_FROM, to: BUILD_TO });
+              var ct = (cr && Array.isArray(cr.trades)) ? cr.trades : (Array.isArray(cr) ? cr : []);
+              if(ct.length) trades = trades.concat(ct);
+            }catch(e){}
+          }
+        }
+      }
+      lastTrades = trades || [];
+      log("BUILD BACKTEST DONE — Trades: " + lastTrades.length + (lastTrades.length ? " (hindi na 0)" : " — 0 pa rin, tingnan ang Hunt result / Core."));
+      return lastTrades;
+    }catch(e){ log("BUILD BACKTEST FAIL — error: " + (e && e.message ? e.message : e)); return []; }
+  }
+  function debugInput(){ return { trades: lastTrades || [], candles: lastCandles || [], config: getConfig(), strategy: lastStrategy || {}, pre: lastPreResult || null, preResult: lastPreResult || null }; }
+  function showDebugResult(name, result){ if(!result || typeof result !== "object"){ setDebug("fail", "DEBUG: FAIL — " + name + " walang balik"); dlog("DEBUG FAIL — " + name + ": walang balik mula sa DJTECH_DEBUG."); return; } var pass = result.pass === true; var errs = Array.isArray(result.errors) ? result.errors : []; if(pass){ setDebug("pass", "DEBUG: PASS — " + name); dlog("DEBUG PASS — " + name + ": " + JSON.stringify(result)); } else { setDebug("fail", "DEBUG: FAIL — " + name); dlog("DEBUG FAIL — " + name + ": errors=" + JSON.stringify(errs) + " full=" + JSON.stringify(result)); } }
+  function fmtNum(v){ if(v === null || v === undefined) return "(wala)"; if(typeof v === "number" && !isFinite(v)) return String(v); if(typeof v === "number") return v.toFixed(4); return String(v); }
+  function fmtMoney(v){ if(v === null || v === undefined || typeof v !== "number" || !isFinite(v)) return "(wala)"; var s = v.toFixed(2); return s.replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
+// END FILE: Js/NewbuilderUI.js
+// ============================================================
+// END FILE [4/8]: NewbuilderUI.js
+// ============================================================
+
+// ============================================================
+// START FILE [5/8]: Pre.js
+// ============================================================
+(function(){
+"use strict";
+// PRE lang. Generic: Strategy (pili) + DJTECH_SIGNAL (library) + DJTECH_SYSTEM (system), tulad ni Hunt.
+// PRE PASS lang ang pwedeng tumuloy sa RUN / HUNT. Walang PRE = walang HUNT.
+function isNum(v){ return typeof v==="number" && isFinite(v); }
+function tMs(c){ var t=c?c.t:null; if(isNum(t)) return t; var p=Date.parse(t); return isNum(p)?p:0; }
+function coinOf(c){ if(!c) return "__single__"; if(typeof c.coin==="string"&&c.coin) return c.coin; if(typeof c.symbol==="string"&&c.symbol) return c.symbol; return "__single__"; }
+function dayK(ms){ var d=new Date(ms); return d.getUTCFullYear()+"-"+(d.getUTCMonth()+1)+"-"+d.getUTCDate(); }
+function tfTok(n){ if(typeof n!=="string") return null; return n.trim().split(/\s+/)[0].toUpperCase(); }
+function failRes(e){ return {pass:false,errors:e}; }
+function okRes(extra){ var r={pass:true,errors:[]}; for(var k in (extra||{})) r[k]=extra[k]; return r; }
+// Session start/end: tanggapin start_minutes / start_min / start, end_minutes / end_min / end. (FIX 1)
+function sessSE(o){ if(!o) return [null,null]; var s=o.start_minutes; if(!isNum(s)) s=o.start_min; if(!isNum(s)) s=o.start; var e=o.end_minutes; if(!isNum(e)) e=o.end_min; if(!isNum(e)) e=o.end; return [isNum(s)?s:null,isNum(e)?e:null]; }
+function sigName(s){
+  if(typeof s.signal==="string"&&s.signal) return s.signal;
+  if(typeof s.signal_name==="string"&&s.signal_name) return s.signal_name;
+  if(s.entry&&typeof s.entry.type==="string"&&s.entry.type.indexOf("PrevDay")!==-1) return "PrevDay-breakout";
+  if(s.entry&&typeof s.entry.rule_1_breakout==="string"&&s.entry.rule_1_breakout.indexOf("PrevDay")!==-1) return "PrevDay-breakout";
+  return null;
+}
+// BAGO: Strategy = pili lang { name, timeframe, signal, lookback, trend, session }.
+function checkBago(s,SG,SY){
+  var e=[];
+  if(!SG||!SG.signals) return ["Signal.js wala / kulang — ipasa sa checkStrategy(strategy, signal, system)"];
+  if(!SY) return ["System.json kulang — ipasa sa checkStrategy(strategy, signal, system)"];
+  if(SG.timeframes&&SG.timeframes.indexOf(tfTok(s.timeframe))===-1) e.push("timeframe not supported: "+String(s.timeframe));
+  var sn=sigName(s); if(!sn) e.push("signal not supported: (walang signal sa Strategy.json)");
+  else if(!SG.signals[sn]) e.push("signal not supported: "+sn);
+  var tn=(typeof s.trend==="string"&&s.trend)?s.trend:(typeof s.trend_name==="string"?s.trend_name:null);
+  if(!tn) e.push("trend not supported: (walang trend sa Strategy.json)");
+  else if(!(SG.trends||{})[tn]) e.push("trend not supported: "+tn);
+  var ss=(typeof s.session==="string"&&s.session)?s.session:(typeof s.session_name==="string"?s.session_name:null);
+  if(!ss) e.push("session not supported: (walang session sa Strategy.json)");
+  else if(!(SG.sessions||{})[ss]) e.push("session not supported: "+ss);
+  if(s.lookback!==undefined&&s.lookback!==null&&(!isNum(s.lookback)||s.lookback<=0)) e.push("lookback: dapat number > 0");
+  if(!SY.periods||!SY.periods.BUILD||!SY.periods.VALIDATE||!SY.periods.ROBUSTNESS||!SY.periods.FINAL) e.push("System.json kulang: periods");
+  else for(var k in SY.periods){ var p=SY.periods[k]; if(!p||!isNum(Date.parse(p.from||p.start))||!isNum(Date.parse(p.to||p.end))) e.push("System.json kulang: periods."+k); }
+  if(!SY.atr||!isNum(SY.atr.period)||SY.atr.period<=0) e.push("System.json kulang: atr.period");
+  if(!SY.FEE_A||!isNum(SY.FEE_A.feePerSide)||!isNum(SY.FEE_A.slippagePerSide)) e.push("System.json kulang: FEE_A");
+  var g=(s&&s.grid)?s.grid:((SY&&SY.grid)?SY.grid:null);
+  if(!g||!g.sl||!g.tp||!g.trail||!g.sl.length||!g.tp.length||!g.trail.length) e.push("grid kulang: kailangan sa Strategy.json (strategy.grid) o System.json");
+  if(!SY.coins||!SY.coins.length) e.push("System.json kulang: coins");
+  return e;
+}
+// LUMA: dati mong check pa rin — pre 500, D1, threshold 0, bias both, periods, atr 14, session 0-420.
+function checkLuma(s){
+  var e=[];
+  var pre=s.pre||null;
+  if(!pre) return ["strategy.pre kulang"];
+  var lb=(isNum(pre.lookback_candles)?pre.lookback_candles:(isNum(pre.lookback)?pre.lookback:null));
+  if(lb!==500) e.push("pre.lookback_candles: dapat 500, nakuha "+String(lb));
+  if(pre.higher_tf!=="D1") e.push("pre.higher_tf: dapat D1, nakuha "+String(pre.higher_tf));
+  if(pre.threshold!==0) e.push("pre.threshold: dapat 0, nakuha "+String(pre.threshold));
+  if(pre.bias!=="both") e.push("pre.bias: dapat both, nakuha "+String(pre.bias));
+  var P=s.periods||null;
+  if(!P) e.push("periods: kulang");
+  else for(var k in {BUILD:1,VALIDATE:1,ROBUSTNESS:1,FINAL:1}){ var p=P[k]; if(!p||!isNum(Date.parse(p.from||p.start))||!isNum(Date.parse(p.to||p.end))) e.push("periods."+k+": kulang / hindi date"); }
+  var ap=(s.atr&&isNum(s.atr.period))?s.atr.period:(isNum(s.atr_period)?s.atr_period:null);
+  if(ap!==14) e.push("atr.period: dapat 14, nakuha "+String(ap));
+  var sess=(s.filters&&s.filters.session)||s.session||s.asia_session||null;
+  var se=sessSE(sess);
+  if(se[0]===null||se[1]===null) e.push("session: kulang (start_minutes / end_minutes)");
+  else if(se[0]!==0||se[1]!==420) e.push("session: dapat 0-420, nakuha "+se[0]+"-"+se[1]);
+  if(!tfTok(s.timeframe)) e.push("timeframe: kulang");
+  return e;
+}
+// 2 format: BAGO (signal string) o LUMA (pre / periods / atr / session object). Pag parehong FAIL, balik errors, hindi crash.
+function checkStrategy(s,SG,SY){
+  try{
+    s=s||{};
+    SG=SG||(typeof window!=="undefined"?window.DJTECH_SIGNAL:null)||null;
+    SY=SY||(typeof window!=="undefined"?window.DJTECH_SYSTEM:null)||null;
+    var isBago=(typeof s.signal==="string"&&!!s.signal)||(typeof s.signal_name==="string"&&!!s.signal_name);
+    if(isBago){ var eb=checkBago(s,SG,SY); if(!eb.length) return okRes({format:"BAGO"}); return failRes(eb); }
+    var el2=checkLuma(s); if(!el2.length) return okRes({format:"LUMA"});
+    return failRes(el2);
+  }catch(err){ return failRes(["checkStrategy error: "+(err&&err.message?err.message:err)]); }
+}
+function checkConfig(cfg){
+  try{
+    cfg=cfg||(typeof window!=="undefined"?window.DJTECH_CONFIG:null)||null;
+    if(!cfg) return failRes(["config: wala — DJTECH_CONFIG"]);
+    var f=cfg.FEE_A||cfg.fee||null;
+    if(!f||!isNum(f.feePerSide)||!isNum(f.slippagePerSide)) return failRes(["config: FEE_A kulang (feePerSide / slippagePerSide)"]);
+    return okRes();
+  }catch(err){ return failRes(["checkConfig error: "+(err&&err.message?err.message:err)]); }
+}
+function checkCandlesShape(candles){
+  try{
+    if(!Array.isArray(candles)||!candles.length) return failRes(["candles: wala / hindi array"]);
+    for(var i=0;i<candles.length;i++){
+      var c=candles[i];
+      if(!c||(!isNum(tMs(c))&&!isNum(c.t))) return failRes(["candles["+i+"]: t kulang"]);
+      if(!isNum(c.o)||!isNum(c.h)||!isNum(c.l)||!isNum(c.c)) return failRes(["candles["+i+"]: o/h/l/c kulang"]);
+      if(c.v!==undefined&&c.v!==null&&!isNum(c.v)) return failRes(["candles["+i+"]: v hindi number"]);
+      if(c.h<c.l) return failRes(["candles["+i+"]: h < l"]);
+    }
+    return okRes({count:candles.length});
+  }catch(err){ return failRes(["checkCandlesShape error: "+(err&&err.message?err.message:err)]); }
+}
+function checkGolden(){
+  try{
+    var Core=(typeof window!=="undefined"&&window.DJTECH_CORE)?window.DJTECH_CORE:null;
+    if(!Core&&typeof module!=="undefined"){ try{ Core=require("./Core.js"); }catch(e){ Core=null; } }
+    if(!Core||typeof Core.checkGolden!=="function") return failRes(["Core.checkGolden wala — HAYAAAN MUNA, hindi FAIL"]);
+    return Core.checkGolden();
+  }catch(err){ return failRes(["checkGolden error: "+(err&&err.message?err.message:err)]); }
+}
+function runPre(candles,strategy,config,SG,SY){
+  try{
+    var e=[];
+    var cs=checkStrategy(strategy,SG,SY); if(!cs.pass) e=e.concat(cs.errors);
+    var cc=checkConfig(config); if(!cc.pass) e=e.concat(cc.errors);
+    var sh=checkCandlesShape(candles); if(!sh.pass) e=e.concat(sh.errors);
+    var g=checkGolden(); if(!g.pass) e=e.concat(g.errors);
+    if(!e.length){
+      var s=strategy||{}, sn=sigName(s);
+      SG=SG||(typeof window!=="undefined"?window.DJTECH_SIGNAL:null)||null;
+      SY=SY||(typeof window!=="undefined"?window.DJTECH_SYSTEM:null)||null;
+      var sd=SG&&SG.signals?SG.signals[sn]:null;
+      var coins=(SY&&SY.coins)||(s.filters&&s.filters.coins)||s.coins||[];
+      var byCoin={}; for(var i=0;i<(candles||[]).length;i++){ var cn=coinOf(candles[i]); (byCoin[cn]=byCoin[cn]||[]).push(candles[i]); }
+      for(var ci=0;ci<coins.length;ci++){
+        var coin=coins[ci], list=byCoin[coin]||[];
+        if(!list.length){ e.push("candles: walang "+coin); continue; }
+        if(sd&&sd.source==="PrevDay"){
+          var days={}; for(var di=0;di<list.length;di++) days[dayK(tMs(list[di]))]=1;
+          if(Object.keys(days).length<2) e.push("candles: kulang araw para sa PrevDay ("+coin+") — kailangan >= 2 UTC araw");
+        } else if(sd&&sd.source==="prev N bars"){
+          var N=isNum(s.lookback)?s.lookback:null;
+          if(!N){ var mN=String(sd.type||"").match(/(\d+)\s*(M\d+|H\d+|D1)/); N=mN?+mN[1]:null; }
+          if(N&&list.length<N+1) e.push("candles: kulang bars para sa prev N bars ("+coin+") — kailangan >= "+(N+1));
+        } else if(sd&&sd.type==="OB+FVG"){ if(list.length<3) e.push("candles: kulang bars para sa OB-FVG ("+coin+") — kailangan >= 3"); }
+      }
+    }
+    if(e.length) return failRes(e);
+    return okRes({format:cs.format,count:sh.count});
+  }catch(err){ return failRes(["runPre error: "+(err&&err.message?err.message:err)]); }
+}
+if(typeof window!=="undefined"){ window.DJTECH_PRE={checkStrategy:checkStrategy,checkConfig:checkConfig,checkCandlesShape:checkCandlesShape,checkGolden:checkGolden,runPre:runPre,detectPre:runPre}; }
+if(typeof module!=="undefined"&&module.exports){ module.exports={checkStrategy:checkStrategy,checkConfig:checkConfig,checkCandlesShape:checkCandlesShape,checkGolden:checkGolden,runPre:runPre,detectPre:runPre}; }
+})();
+// ============================================================
+// END FILE [5/8]: Pre.js
+// ============================================================
+
+// ============================================================
+// START FILE [6/8]: Signal.js
+// ============================================================
+window.DJTECH_SIGNAL = {
+  timeframes: ["M30","H1","H4","D1"],
+  signals: {
+    "PrevDay-breakout": { type: "PrevDay High/Low breakout", source: "PrevDay" },
+    "48-H1-breakout": { type: "48 H1 High/Low breakout", source: "prev N bars", exclude_signal_candle: true },
+    "OB-FVG": { type: "OB+FVG", entries: ["OB","FVG"], confluence: "all" }
+  },
+  trends: {
+    "none": { type: "none" },
+    "EMA50-D1": { type: "EMA50_D1", period: 50, seed: "SMA", source: "closed D1 close" }
+  },
+  sessions: {
+    "24h": { start_min: 0, end_min: 1440 },
+    "Asia": { start_min: 0, end_min: 420 },
+    "08-22": { start_min: 480, end_min: 1320 }
+  }
+};
+// ============================================================
+// END FILE [6/8]: Signal.js
+// ============================================================
+
+// ============================================================
+// START FILE [7/8]: Sleep.js
+// ============================================================
+// START FILE: Js/Sleep.js
+// PATH: C:\xampp\htdocs\djtech\newbuilder\Js\Sleep.js
+// SLEEPMODE lang, para sa v8. Sensor + setter lang — mag-set lang ng sleep = true,
+// HINDI mag-block ng call. Hindi ginalaw: HUNT compute, Pass rules, grid, cache,
+// Monthly Income (FULL/59.0), COPY logic, fetch PHP/candles.php?action=candles,
+// Js/Newbuilder.js (maliban sa 3-line hook + 2 supporting lines), Js/Hunt.js file,
+// header, TAB LOGS / HUNT LOG, 8 buttons sa baba, <style>, Css/Newbuilder.css.
+// 2 TRIGGER, parehong nagse-set lang ng sleep (yung hook sa Newbuilder.js yung
+// mag-skip ng 1 round, auto-clear, tuloy):
+//  (1) 2x sunod AUTO RUN DONE — status: NO FINAL PASS FOUND -> log "SLEEPMODE — pause 1 round".
+//      Yung DONE line, nasa #log (v8 format: "AUTO RUN DONE — status: X | search rounds: N / 5").
+//      Yung ibang status (FINAL PASS FOUND / DATA INCOMPLETE / STOPPED BY USER / PRE FAIL),
+//      nagre-reset ng streak — hindi sila NO FINAL PASS.
+//  (2) Idle 5 min habang naka-AUTO -> log "SLEEPMODE — idle, pause".
+// CONTINUE / START, gumigising via wake() — tinatawag ni Control.js.
+// Shared state: window.DJTECH_CONTROL.state (si Control.js yung may-ari). Pag wala si Control.js,
+// local state lang — log pa rin, pero walang hook na maghihintay (hindi naka-install si Control.js).
+(function(){
+  var st = (window.DJTECH_CONTROL && window.DJTECH_CONTROL.state) || { stop: false, pause: false, sleep: false, sleepReason: "", streak: 0, paper: true, pausedAtRound: 0 };
+  function el(id){ return document.getElementById(id); }
+  function logToLog(msg){
+    var l = el("log"); if(!l) return;
+    l.textContent += "\n[" + new Date().toISOString() + "] " + msg;
+    l.scrollTop = l.scrollHeight;
+  }
+  function render(){ var c = window.DJTECH_CONTROL; if(c && typeof c.render === "function") c.render(); }
+  function huntStatusText(){ var n = el("huntStatus"); return n ? n.textContent : ""; }
+  function autoActive(){ return huntStatusText().indexOf("AUTO RUN TUMATAKBO") >= 0; }
+  function wake(){
+    if(!st.sleep) return;
+    st.sleep = false; st.sleepReason = "";
+    logToLog("SLEEPMODE — gising, tuloy.");
+    render();
+  }
+  // TRIGGER 1: bantayan yung #log. Bawat AUTO RUN DONE, i-check yung status.
+  // setTimeout 3s — para naka-load na si Control.js / #log bago mag-observe.
+  setTimeout(function(){
+    var logEl = el("log"); if(!logEl) return;
+    var lastLen = logEl.textContent.length;
+    var mo = new MutationObserver(function(){
+      var full = logEl.textContent;
+      if(full.length <= lastLen) return;
+      var fresh = full.slice(lastLen); lastLen = full.length;
+      var m = /AUTO RUN DONE — status: ([^|]+)/.exec(fresh); if(!m) return;
+      var status = m[1].trim();
+      if(status === "NO FINAL PASS FOUND"){
+        st.streak++;
+        if(st.streak >= 2){
+          st.streak = 0; st.sleep = true; st.sleepReason = "cooldown";
+          logToLog("SLEEPMODE — pause 1 round");
+          render();
+        } else { render(); }
+      } else { if(st.streak !== 0){ st.streak = 0; render(); } }
+    });
+    mo.observe(logEl, { childList: true, characterData: true, subtree: true });
+  }, 3000);
+  // TRIGGER 2: idle 5 min habang naka-AUTO. User activity = click / key / galaw ng mouse / scroll.
+  var lastActivity = Date.now();
+  function poke(){ lastActivity = Date.now(); }
+  ["click", "keydown", "mousemove", "wheel", "touchstart"].forEach(function(t){
+    document.addEventListener(t, poke, true);
+  });
+  setInterval(function(){
+    if(st.sleep) return;
+    if(!autoActive()) return;
+    if(Date.now() - lastActivity > 5 * 60 * 1000){
+      st.sleep = true; st.sleepReason = "idle";
+      logToLog("SLEEPMODE — idle, pause");
+      render();
+    }
+  }, 30000);
+  window.DJTECH_SLEEP = { wake: wake };
+})();
+// END FILE: Js/Sleep.js
+// ============================================================
+// END FILE [7/8]: Sleep.js
+// ============================================================
+
+// ============================================================
+// START FILE [8/8]: System.js
+// ============================================================
+window.DJTECH_SYSTEM = {
+  coins: ["BTC","ETH","SOL","XRP","BNB"],
+  market: "Futures",
+  base_timeframe: "M15",
+  periods: {
+    BUILD: { from: "2022-01-01T00:00:00Z", to: "2024-12-31T23:59:59Z" },
+    VALIDATE: { from: "2025-01-01T00:00:00Z", to: "2025-06-30T23:59:59Z" },
+    ROBUSTNESS: { from: "2025-07-01T00:00:00Z", to: "2026-03-31T23:59:59Z" },
+    FINAL: { from: "2026-04-01T00:00:00Z", to: "2026-11-30T23:59:59Z" }
+  },
+  atr: { period: 14, type: "Wilder" },
+  FEE_A: { feePerSide: 0.0005, slippagePerSide: 0.0005 },
+  risk_per_trade: 0.01,
+  max_open: 1,
+  trades_per_coin_per_day: 1,
+  one_trade_per_coin_per_day: true,
+  first_only: true
+};
+// ============================================================
+// END FILE [8/8]: System.js
+// ============================================================

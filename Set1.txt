@@ -1,0 +1,2326 @@
+/* MERGED FILE: 10 file(s)
+ * Bawat file ay nasa pagitan ng "START FILE" at "END FILE" markers.
+ * Files:
+ *  1. AutoRun.js
+ *  2. Config.js
+ *  3. Control.js
+ *  4. Core.js
+ *  5. Db.js
+ *  6. DbSave.js
+ *  7. Debug.js
+ *  8. Golden-Trail-Test.js
+ *  9. Hunt.js
+ *  10. Live.html
+ */
+
+// ============================================================
+// START FILE [1/10]: AutoRun.js
+// ============================================================
+// START FILE: Js/AutoRun.js
+// PATH: C:\xampp\htdocs\djtech\newbuilder\Js\AutoRun.js
+// BAGONG FILE — DITO LAHAT NG AUTO RUN COMPUTE. Lipat lang mula Js/Newbuilder.js, WALANG binago sa logic.
+// Order (hindi pwedeng baliktarin): PRE 1 beses -> HUNT (BUILD lang) -> BUILD metrics -> STABILITY -> NEIGHBORHOOD/ISOLATED -> TOP 3 -> MIX -> FREEZE -> SCREENING.
+// Bawal basahin VALIDATE / ROBUSTNESS / FINAL habang nag-MIX.
+// LOAD ORDER: Js/AutoRun.js BAGO Js/Newbuilder.js. Classic scripts, iisang global scope — yung functions dito, tinatawag lang pag pindot na (PRE/HUNT state, galing Newbuilder.js).
+// Strategy14-MIX12 LOCKED. Hunt.js compute, hindi ginalaw dito.
+"use strict";
+  // AUTO RUN — BUILD-ONLY SEARCH -> FREEZE -> SCREENING.
+  // PHASE 1 SEARCH (BUILD lang): HUNT -> BUILD-only eval -> Neighborhood Check -> TOP 3 centers (C1 Profit + C2 Stability + C3 Lowest BUILD MaxDD, dedupe) -> MIX (max 3 centers x max 9 combos = max 27 / MIX round, max 5 rounds, max 13 HUNT executions). HUNT mismo, 9 lang (1 center x 9).
+  // Habang nagmi-MIX, perPeriod.BUILD lang yung binabasa. BAWAL sa MIX loop: screenFinalPass, combo.pass, perPeriod.VALIDATE, perPeriod.ROBUSTNESS, perPeriod.FINAL.
+  // TWIN-DATASET GUARANTEE: pag binago yung VALIDATE / ROBUSTNESS, hindi magbabago yung BUILD ranking, TOP 3, MIX sequence, o frozen shortlist — kasi hindi sila binabasa habang nagmi-MIX.
+  // PHASE 2 FREEZE: pag ubos na yung search (max rounds / same TOP 1 2x / same grid / walang centers / DATA INCOMPLETE), FREEZE yung shortlist (array ng {sl,tp,trail} values, hindi reference).
+  // PHASE 3 SCREENING: VALIDATE / ROBUSTNESS, sa frozen candidates lang. FINAL PASS = BUILD + VALIDATE + ROBUSTNESS + !ruin, sa dulo lang. Pag fail -> NO FINAL PASS FOUND, hindi restart.
+  function isNumB(v){ return typeof v === "number" && isFinite(v); }
+  // FIX fmtNum, dito mismo sa AutoRun.js — self-contained. Dating nasa lumang monolith Newbuilder.js lang, NAKA-LOOB sa ibang function (hindi global), at yung NewbuilderUI.js na may fmtNum, hindi naka-load sa HTML. Kaya pag tumawag si fmtTop ng fmtNum, "fmtNum is not defined" — nag-crash yung AUTO RUN sa pag-print pa lang ng TOP. Exact dating formatter: null/undefined -> "(wala)", non-finite number -> String(v), number -> toFixed(4), iba -> String(v). Kaya same format yung TOP print sa dati.
+  function fmtNum(v){ if(v === null || v === undefined) return "(wala)"; if(typeof v === "number" && !isFinite(v)) return String(v); if(typeof v === "number") return v.toFixed(4); return String(v); }
+  // FIX renderHuntResult + helpers, dito mismo sa AutoRun.js — self-contained, katulad ng fmtNum. Walang renderHuntResult na naka-define sa AutoRun.js, at wala rin sya sa ibang naka-load na JS (nasa NewbuilderUI.js lang sya, hindi naka-load) — kaya nag-crash yung runAuto sa dulo, bago mag-render ng HUNT box / Right box at bago ma-enable yung COPY buttons. Kinopya verbatim mula sa current TOP-1 version (NewbuilderUI.js), display lang, walang binago sa logic — HUNT box = TOP 1 block, Right box = 2-line TOP 1, lastHuntText = full HUNT report. GUARD lang yung nadagdag (typeof checks) para hindi mag-crash kung may helper na hindi naka-load.
+  function top1Metrics(cb){
+    // REPORT — TOP 1 LANG, 5 METRICS LANG. Display lang. Lahat ng values, galing sa existing compute (Hunt.js / perPeriod), walang bagong logic, walang imbento.
+    // 1. Quality % = (BUILD passCount + VALIDATE passCount + ROBUSTNESS passCount) / 15 x 100. Pag RUIN = YES, 0% agad.
+    var bPC = passCountOf(cb, "BUILD");
+    var vPC = passCountOf(cb, "VALIDATE");
+    var rPC = passCountOf(cb, "ROBUSTNESS");
+    var totalPC = bPC + vPC + rPC;
+    var ruin = false;
+    if(cb && (cb.ruin === true || cb.RUIN === true)) ruin = true;
+    if(cb && cb.perPeriod){ var _rp = ["BUILD", "VALIDATE", "ROBUSTNESS"]; for(var _ri = 0; _ri < _rp.length; _ri++){ var _pp = cb.perPeriod[_rp[_ri]]; if(_pp && _pp.ruin === true) ruin = true; } }
+    var quality = ruin ? 0 : Math.round((totalPC / 15) * 100);
+    var monthsInfo = (typeof totalMonthsInfo === "function") ? totalMonthsInfo() : null; // GUARD: totalMonthsInfo, baka hindi naka-load — fallback 59 months pa rin (dating fallback).
+    var months = (monthsInfo && monthsInfo.months) ? monthsInfo.months : 59;
+    // 2. Monthly Income (less lahat) = Net PnL (less fees) / 59.0 months. Net PnL = FULL / overall lang (cb.pnlPesos / cb.netPesos, yung overall galing Hunt.js). HUWAG i-sum yung BUILD+VALIDATE+ROBUSTNESS perPeriod netPesos — double-count, may overlap yung periods. FIX1: tinanggal yung sum.
+    var netPnl = null;
+    if(cb && typeof cb.pnlPesos === "number" && isFinite(cb.pnlPesos)) netPnl = cb.pnlPesos;
+    else if(cb && typeof cb.netPesos === "number" && isFinite(cb.netPesos)) netPnl = cb.netPesos;
+    var monthlyIncome = (netPnl !== null && months > 0) ? (netPnl / months) : null;
+    // 3. Monthly Trade = Total Trades / 59.0 months. Total Trades = overall (cb.Trades, fallback sum perPeriod).
+    var totalTrades = null;
+    if(cb && typeof cb.Trades === "number" && isFinite(cb.Trades)) totalTrades = cb.Trades;
+    else if(cb && cb.perPeriod){ var tSum = 0, tOk = true; var _tp = ["BUILD", "VALIDATE", "ROBUSTNESS"]; for(var _ti = 0; _ti < _tp.length; _ti++){ var _pp3 = cb.perPeriod[_tp[_ti]]; if(_pp3 && typeof _pp3.Trades === "number" && isFinite(_pp3.Trades)){ tSum += _pp3.Trades; } else { tOk = false; break; } } if(tOk) totalTrades = tSum; }
+    var monthlyTrade = (totalTrades !== null && months > 0) ? (totalTrades / months) : null;
+    // 4. WR = Wins / Trades x 100 (overall). Fallback: cb.winRate, tapos BUILD winRate.
+    var wins = null;
+    if(cb && typeof cb.Wins === "number" && isFinite(cb.Wins)) wins = cb.Wins;
+    else if(cb && cb.perPeriod){ var wSum = 0, wOk = true; var _wp = ["BUILD", "VALIDATE", "ROBUSTNESS"]; for(var _wi = 0; _wi < _wp.length; _wi++){ var _pp4 = cb.perPeriod[_wp[_wi]]; if(_pp4 && typeof _pp4.Wins === "number" && isFinite(_pp4.Wins)){ wSum += _pp4.Wins; } else { wOk = false; break; } } if(wOk) wins = wSum; }
+    var wr = null;
+    if(wins !== null && totalTrades !== null && totalTrades > 0) wr = (wins / totalTrades) * 100;
+    else if(cb && typeof cb.winRate === "number" && isFinite(cb.winRate)) wr = cb.winRate;
+    else if(cb && cb.perPeriod && cb.perPeriod.BUILD && typeof cb.perPeriod.BUILD.winRate === "number" && isFinite(cb.perPeriod.BUILD.winRate)) wr = cb.perPeriod.BUILD.winRate;
+    // 5. Loose Strike = Longest Loose Strike galing sa existing compute (Hunt.js: cb.longestLooseStrike, overall). Hindi binago. Fallback: longestLosing, perPeriod.BUILD.longestLooseStrike, parse reportLine.
+    var loose = null;
+    if(cb && typeof cb.longestLooseStrike === "number" && isFinite(cb.longestLooseStrike)) loose = cb.longestLooseStrike;
+    else if(cb && typeof cb.longestLosing === "number" && isFinite(cb.longestLosing)) loose = cb.longestLosing;
+    else if(cb && cb.perPeriod && cb.perPeriod.BUILD && typeof cb.perPeriod.BUILD.longestLooseStrike === "number" && isFinite(cb.perPeriod.BUILD.longestLooseStrike)) loose = cb.perPeriod.BUILD.longestLooseStrike;
+    else if(cb && typeof cb.reportLine === "string"){ var _lm = cb.reportLine.match(/Longest Loose Strike:\s*(\d+)/); if(_lm) loose = parseInt(_lm[1], 10); }
+    return { bPC: bPC, vPC: vPC, rPC: rPC, totalPC: totalPC, ruin: ruin, quality: quality, netPnl: netPnl, monthlyIncome: monthlyIncome, totalTrades: totalTrades, monthlyTrade: monthlyTrade, wr: wr, loose: loose, months: months };
+  }
+  function fmtMoney(v){ if(v === null || v === undefined || typeof v !== "number" || !isFinite(v)) return "(wala)"; var s = v.toFixed(2); return s.replace(/\B(?=(\d{3})+(?!\d))/g, ","); } // Display lang: pesos, 2 decimals + thousands separator.
+  function top1ReportLines(cb){
+    // REPORT — TOP 1 LANG, 5 METRICS LANG. Display lang. Lines 1-2 = 2-line summary sa taas (header + one-liner). Blank. Lines 4-8 = 5 metric lines. Header, 1 beses lang (summary line 1 = detail header).
+    var m = top1Metrics(cb);
+    var trailStr = (cb.trail === null || cb.trail === undefined) ? "null" : String(cb.trail);
+    var header = "TOP 1 — SL " + cb.sl + " / TP " + cb.tp + " / Trail " + trailStr;
+    var miStr = (m.monthlyIncome !== null) ? ((m.monthlyIncome > 0 ? "+" : "") + fmtMoney(m.monthlyIncome) + " / mo (less lahat)") : "(wala)";
+    var mtStr = (m.monthlyTrade !== null) ? (m.monthlyTrade.toFixed(1) + " / mo") : "(wala)";
+    var wrStr = (m.wr !== null) ? (Math.round(m.wr) + "%") : "(wala)";
+    var looseStr = (m.loose !== null) ? String(m.loose) : "(wala)";
+    var oneLiner = "TOP 1: Quality " + m.quality + "% (" + m.totalPC + "/15) | Monthly Income " + miStr + " | Monthly Trade " + mtStr + " | WR " + wrStr + " | Loose Strike " + looseStr;
+    var L = [];
+    L.push(header);
+    L.push(oneLiner);
+    L.push("");
+    L.push("Quality %: " + m.quality + "% (" + m.totalPC + "/15) | BUILD " + m.bPC + "/5 | VALIDATE " + m.vPC + "/5 | ROBUSTNESS " + m.rPC + "/5 | RUIN: " + (m.ruin ? "YES" : "NO"));
+    L.push("Monthly Income (less lahat): " + ((m.monthlyIncome !== null) ? ((m.monthlyIncome > 0 ? "+" : "") + fmtMoney(m.monthlyIncome) + " / month") : "(wala)"));
+    L.push("Monthly Trade: " + ((m.monthlyTrade !== null) ? (m.monthlyTrade.toFixed(1) + " / month") : "(wala)"));
+    L.push("WR: " + wrStr);
+    L.push("Loose Strike: " + looseStr);
+    return L;
+  }
+  function renderHuntResult(r){
+    if(typeof updateDeterminismHash === "function") updateDeterminismHash(); // GUARD: baka hindi naka-load — lastDetHash, naka-set na galing PRE.
+    var detStr = lastDetHash ? lastDetHash : ("FAIL — " + (lastDetError || "walang hash"));
+    var combos = r.combos || [];
+    var lines = [];
+    lines.push("HUNT: " + (r.pass ? "PASS" : "FAIL"));
+    lines.push("Determinism hash: " + detStr);
+    lines.push("Combos: " + (r.combo_count !== undefined ? r.combo_count : combos.length) + ", Coins: " + HUNT_COINS.join(", "));
+    lines.push("Candles: " + (r.candles !== undefined ? r.candles : (lastCandles ? lastCandles.length : 0)) + ", Candles M30: " + (r.candles_m30 !== undefined ? r.candles_m30 : "(wala)"));
+    window.DJTECH_DB_M30 = r.candles_m30; // 1-LINE EXPOSE (M30): yung M30, galing mismo sa HUNT result — Db.js, ito yung babasahin. Hindi nito ginalaw yung HUNT compute / COPY / kahit ano. Pag undefined, hindi numeric — Db.js, i-ignore, keep-last pa rin.
+    lines.push("Errors: " + JSON.stringify(r.errors || []));
+    function perStr(cb, pkey){
+      var pp = cb.perPeriod ? cb.perPeriod[pkey] : null;
+      if(!pp) return pkey + " (wala)";
+      var net = 0;
+      for(var qi = 0; qi < HUNT_COINS.length; qi++){ var m = pp[HUNT_COINS[qi]]; if(!m) continue; net += (m.NetR || 0); }
+      return pkey + " NetR " + fmtNum(net) + " / passCount " + (pp.passCount !== undefined ? pp.passCount : "?") + "/5";
+    }
+    // V8 BUG FIX 4: DISPLAY LANG — per-combo, BUILD reportLine lang (perPeriod.BUILD.reportLine: BUILD R-line + BUILD equity line). HINDI cb.reportLine — overall/FULL equity yun, kaya iba yung End Fund sa AUTO RUN (BUILD). IISANG BUILD compute: HUNT at AUTO RUN, buildEndFundOf lang.
+    for(var ci = 0; ci < combos.length; ci++){
+      var cb = combos[ci];
+      var bPP = cb && cb.perPeriod ? cb.perPeriod.BUILD : null;
+      var bRL = bPP && typeof bPP.reportLine === "string" && bPP.reportLine ? bPP.reportLine : null;
+      if(bRL){
+        lines.push(bRL);
+        // Months/buckets block lang (mula "Months:" pataas) — walang End Fund dito, kaya hindi nakaka-conflict sa BUILD compute. Pinapanatili yung buckets/months display.
+        if(cb && typeof cb.reportLine === "string" && cb.reportLine){
+          var mi = cb.reportLine.indexOf("Months:");
+          if(mi >= 0){ lines.push(cb.reportLine.slice(mi)); }
+        }
+      } else {
+        var trailStr = (cb.trail === null || cb.trail === undefined) ? "null" : String(cb.trail);
+        lines.push("COMBO " + (ci + 1) + " | SL " + cb.sl + " | TP " + cb.tp + " | Trail " + trailStr + " | BUILD End Fund: " + fmtNum(buildEndFundOf(cb)) + " | " + perStr(cb, "BUILD") + " | " + perStr(cb, "VALIDATE") + " | " + perStr(cb, "ROBUSTNESS") + " | " + perStr(cb, "FINAL") + " | BUILD TOTAL Trades " + (cb.Trades !== undefined ? cb.Trades : "?") + " / NetR " + fmtNum(cb.NetR) + " / PF " + fmtNum(cb.PF) + " / MaxDD " + fmtNum(cb.MaxDD) + " | " + (cb.pass ? "PASS" : "FAIL"));
+      }
+    }
+    // V8 BUG FIX 4: TOP 10 — LAGING compute dito mula combos, sort by BUILD End Fund (buildEndFundOf = perPeriod.BUILD.equityEnd). HINDI r.top10[] — yun, naka-sort by OVERALL equityEnd (cb.equityEnd), kaya iba yung HUNT TOP 1 sa AUTO RUN C1. IISANG BUILD compute.
+    var top10List = combos.filter(function(c){ return (c.Trades || 0) >= 50; }).slice().sort(function(x, y){ var ex = buildEndFundOf(x), ey = buildEndFundOf(y); return (ey === null ? 0 : ey) - (ex === null ? 0 : ex); }).slice(0, 10);
+    if(top10List.length){
+      lines.push("");
+      lines.push("TOP 10 by BUILD End Fund:");
+      for(var ti = 0; ti < top10List.length; ti++){
+        var top = top10List[ti];
+        var tBPP = top && top.perPeriod ? top.perPeriod.BUILD : null;
+        var tBRL = tBPP && typeof tBPP.reportLine === "string" && tBPP.reportLine ? tBPP.reportLine : null;
+        if(tBRL){
+          lines.push("TOP " + (ti + 1) + " | " + tBRL);
+        } else if(top){
+          var tTrail = (top.trail === null || top.trail === undefined) ? "null" : String(top.trail);
+          lines.push("TOP " + (ti + 1) + " | SL " + top.sl + " / TP " + top.tp + " / Trail " + tTrail + " | BUILD End Fund: " + fmtNum(buildEndFundOf(top)) + " | " + (top.pass ? "PASS" : "FAIL"));
+        }
+      }
+    }
+    var passing = [];
+    for(var bi = 0; bi < combos.length; bi++){ if(combos[bi].pass) passing.push(combos[bi]); }
+    passing.sort(function(a, b){ return (b.NetR || 0) - (a.NetR || 0); });
+    if(passing.length){
+      var best = passing[0];
+      var bTrail = (best.trail === null || best.trail === undefined) ? "null" : String(best.trail);
+      lines.push("BEST COMBO: SL " + best.sl + " / TP " + best.tp + " / Trail " + bTrail + " — Trades " + best.Trades + " / NetR " + fmtNum(best.NetR) + " / PF " + fmtNum(best.PF) + " / MaxDD " + fmtNum(best.MaxDD));
+      lines.push("CLOSEST COMBO: Best na rin (may passing combo), hindi na inulit.");
+    } else {
+      lines.push("BEST COMBO: WALA");
+      if(r.closestCombo){
+        var cc = r.closestCombo;
+        var ccTrail = (cc.trail === null || cc.trail === undefined) ? "null" : String(cc.trail);
+        var cpt = 0;
+        if(cc.perPeriod){ var keys = ["BUILD", "VALIDATE", "ROBUSTNESS"]; for(var ki = 0; ki < keys.length; ki++){ var pp2 = cc.perPeriod[keys[ki]]; if(pp2 && pp2.passCount !== undefined) cpt += pp2.passCount; } }
+        lines.push("CLOSEST COMBO: SL " + cc.sl + " / TP " + cc.tp + " / Trail " + ccTrail + " — coinPassTotal " + cpt + " / 15 — NetR " + fmtNum(cc.NetR) + " / PF " + fmtNum(cc.PF) + " / MaxDD " + fmtNum(cc.MaxDD));
+      } else if(combos.length){
+        var cc2 = combos[0];
+        for(var cci = 1; cci < combos.length; cci++){ if((combos[cci].NetR || 0) > (cc2.NetR || 0)) cc2 = combos[cci]; }
+        var cc2Trail = (cc2.trail === null || cc2.trail === undefined) ? "null" : String(cc2.trail);
+        var cpt2 = 0;
+        if(cc2.perPeriod){ var keys2 = ["BUILD", "VALIDATE", "ROBUSTNESS"]; for(var ki2 = 0; ki2 < keys2.length; ki2++){ var pp2b = cc2.perPeriod[keys2[ki2]]; if(pp2b && pp2b.passCount !== undefined) cpt2 += pp2b.passCount; } }
+        var cc2Idx = combos.indexOf(cc2) + 1;
+        lines.push("CLOSEST COMBO: SL " + cc2.sl + " / TP " + cc2.tp + " / Trail " + cc2Trail + " — coinPassTotal " + cpt2 + " / 15 — NetR " + fmtNum(cc2.NetR) + " / PF " + fmtNum(cc2.PF) + " / MaxDD " + fmtNum(cc2.MaxDD) + " (COMBO " + cc2Idx + ", computed dito — walang closestCombo galing kay Hunt)");
+      } else {
+        lines.push("CLOSEST COMBO: WALA");
+      }
+    }
+    lines.push("PASSING: " + passing.length + " / " + combos.length);
+    if(passing.length){ setHunt("pass", "HUNT: PASS — may " + passing.length + " passing combo(s)"); }
+    else { setHunt("fail", "HUNT: FAIL — walang passing combo (pero " + combos.length + " combos na-render)"); }
+    lastHuntText = lines.join("\n"); // REPORT TOP 1: full HUNT report, naka-store pa rin pang-COPY lang (COPY HUNT REPORT, ito yung kinokopya). Hindi na pinapakita sa HUNT box.
+    // REPORT — TOP 1 LANG, 5 METRICS LANG. Display lang. HUNT box, TOP 1 block lang (2-line summary sa taas + 5 metric lines). Yung iba (End Fund, Gross, Fees, PF, MaxDD, Total months, mahabang report), TAGO NA.
+    if(typeof huntBox !== "undefined" && huntBox){ if(top10List.length && top10List[0]){ huntBox.textContent = top1ReportLines(top10List[0]).join("\n"); } else { huntBox.textContent = lines.join("\n"); } } // GUARD: huntBox — Walang TOP 1 (walang combo na Trades >= 50) — full report pa rin, para may makita.
+    // 1BOX-FIX2: kanan, 2-line lang TALAGA: header + one-liner lang. Tinanggal yung "TOP 1 SUMMARY" line, blank line, at "Full report..." note. Full report, sa lastHuntText pa rin pang-COPY.
+    if(typeof rightReportBox !== "undefined" && rightReportBox){ // GUARD
+      var rLines = [];
+      if(top10List.length && top10List[0]){ var top1Sum = top1ReportLines(top10List[0]); rLines.push(top1Sum[0]); rLines.push(top1Sum[1]); }
+      else { rLines.push("TOP 1 — (wala)"); rLines.push("(walang TOP 1 — walang combo na Trades >= 50)"); }
+      rightReportBox.textContent = rLines.join("\n");
+    }
+    if(typeof huntDoneResolver !== "undefined" && huntDoneResolver){ var _res = huntDoneResolver; huntDoneResolver = null; _res(true); } // GUARD
+    if(typeof btnCopyHunt !== "undefined" && btnCopyHunt && combos.length){ btnCopyHunt.disabled = false; } if(typeof btnCopyHuntTop !== "undefined" && btnCopyHuntTop && combos.length){ btnCopyHuntTop.disabled = false; } // GUARD
+  }
+  function cloneStrategy(s){ return JSON.parse(JSON.stringify(s)); }
+  // V8 BUG FIX 2: deep-clone na nagpe-preserve ng functions. JSON clone, tinatanggal yung functions (signal.getSession / signal.sig) — kaya hindi pwedeng gamitin sa signal/system.
+  function deepCloneKeepFn(v){
+    if(Array.isArray(v)) return v.map(deepCloneKeepFn);
+    if(v && typeof v === "object"){
+      var out = {};
+      for(var k in v){ if(Object.prototype.hasOwnProperty.call(v, k)) out[k] = deepCloneKeepFn(v[k]); }
+      return out;
+    }
+    return v; // primitives + functions, by reference
+  }
+  // V8 BUG FIX — BASE Strategy14 grid. HUNT laging BASE grid lang. Hindi kailanman LAST TESTED GRID / MIX grid. Hindi kailanman merge ng 2 grids.
+  var BASE_GRID = { sl: [4.5, 4.5, 4.5], tp: [6.25, 6.5, 6.75], trail: [1.5, 1.55, 1.6] };
+  // Dedupe grid arrays: unique values lang, order preserved. SL [4.5,4.5,4.5] -> [4.5]. 1 combo = 1 beses lang.
+  function dedupeGrid(g){
+    function uq(a){ if(!Array.isArray(a)) return []; var out = [], seen = {}; for(var i = 0; i < a.length; i++){ var k = String(a[i]); if(seen[k]) continue; seen[k] = true; out.push(a[i]); } return out; }
+    g = g || {};
+    return { sl: uq(g.sl), tp: uq(g.tp), trail: uq(g.trail) };
+  }
+  // Dedupe combos: 1 combo (sl,tp,trail) = 1 beses lang, first occurrence lang.
+  function dedupeCombos(list){
+    var out = [], seen = {};
+    for(var i = 0; i < list.length; i++){
+      var cb = list[i]; if(!cb) continue;
+      var k = cb.sl + "|" + cb.tp + "|" + String(cb.trail);
+      if(seen[k]) continue; seen[k] = true; out.push(cb);
+    }
+    return out;
+  }
+  // HUNT strategy: clone ng strategy, pero grid = BASE_GRID (deduped) lang. Hindi lastStrategy.grid, hindi lastTestedGrid, hindi MIX grid.
+  function huntStrategy(s){
+    var ns = cloneStrategy(s || {});
+    if(!ns || typeof ns !== "object") ns = {};
+    ns.grid = dedupeGrid(BASE_GRID);
+    log("HUNT source = BASE_GRID"); // V8 BUG FIX 3: kada BASE_GRID HUNT lang to — manual HUNT at AUTO RUN Round 1 lang yung dumadaan sa huntStrategy. MIX rounds, hindi.
+    return ns;
+  }
+  function gridKey(g){ return JSON.stringify([g.sl, g.tp, g.trail]); }
+  function topKey(t){ return t ? (t.sl + "|" + t.tp + "|" + String(t.trail)) : "(wala)"; }
+  function comboKey(sl, tp, trail){ return sl + "|" + tp + "|" + String(trail); }
+  function round2(v){ return Math.round(v * 100) / 100; }
+  function periodPassOf(cb, period){ return !!(cb && cb.perPeriod && cb.perPeriod[period] && cb.perPeriod[period].periodPass === true); }
+  function passCountOf(cb, period){ var pp = cb && cb.perPeriod ? cb.perPeriod[period] : null; return pp && isNumB(pp.passCount) ? pp.passCount : 0; }
+  // BUG 1 FIX: EXACT field lang — perPeriod.BUILD.equityEnd. Ito yung SAME eq na pinapakita ng HUNT sa BUILD reportLine ("End Fund: " + eq, Hunt.js equity loop).
+  // WALANG fallback sa cb.equityEnd (overall, pagkatapos ng FINAL) — yun yung nagpa-mismatch: NetR tugma (BUILD-only) pero End Fund overall.
+  // Pag walang perPeriod.BUILD.equityEnd -> null -> buildMetrics() complete=false -> DATA INCOMPLETE.
+  function buildEndFundOf(cb){ var pp = cb && cb.perPeriod ? cb.perPeriod.BUILD : null; if(pp && isNumB(pp.equityEnd)) return pp.equityEnd; return null; }
+  function buildMaxDDOf(cb){ var pp = cb && cb.perPeriod ? cb.perPeriod.BUILD : null; if(pp && isNumB(pp.maxDDPesos)) return pp.maxDDPesos; if(pp && isNumB(pp.MaxDD)) return pp.MaxDD; return 0; }
+  function medianOf(arr){ var a = arr.slice().sort(function(x, y){ return x - y; }); var m = Math.floor(a.length / 2); if(a.length % 2) return a[m]; return (a[m - 1] + a[m]) / 2; }
+  // SCREENING ONLY — bawal sa MIX loop. FINAL PASS = BUILD + VALIDATE + ROBUSTNESS + !ruin. Hunt.js: cb.pass = cb.pass && !ruin.
+  function screenFinalPass(cb){
+    var b = periodPassOf(cb, "BUILD");
+    var v = periodPassOf(cb, "VALIDATE");
+    var r = periodPassOf(cb, "ROBUSTNESS");
+    var ruin = false;
+    if(cb && (cb.ruin === true || cb.RUIN === true)) ruin = true;
+    if(cb && cb.perPeriod){
+      var _rp = ["BUILD", "VALIDATE", "ROBUSTNESS"];
+      for(var _ri = 0; _ri < _rp.length; _ri++){
+        var _pp = cb.perPeriod[_rp[_ri]];
+        if(_pp && _pp.ruin === true) ruin = true;
+      }
+    }
+    return { buildPass: b, validatePass: v, robustnessPass: r, ruin: ruin, finalPass: (b === true && v === true && r === true && !ruin) };
+  }
+  // BUILD-ONLY metrics. Bawal dito VALIDATE / ROBUSTNESS / FINAL. Pag walang per-coin BUILD NetR -> complete=false (DATA INCOMPLETE).
+  function buildMetrics(cb){
+    var pp = cb && cb.perPeriod ? cb.perPeriod.BUILD : null;
+    if(!pp) return { complete: false };
+    var nets = [];
+    for(var i = 0; i < HUNT_COINS.length; i++){
+      var s = pp[HUNT_COINS[i]];
+      if(!s || !isNumB(s.NetR)) return { complete: false };
+      nets.push(s.NetR);
+    }
+    var prof = 0; for(var j = 0; j < nets.length; j++){ if(nets[j] > 0) prof++; }
+    // BUG 1 FIX: pag walang perPeriod.BUILD.equityEnd, DATA INCOMPLETE — hindi gagamitin yung overall equityEnd.
+    var bef = buildEndFundOf(cb);
+    if(bef === null) return { complete: false };
+    return { complete: true, key: comboKey(cb.sl, cb.tp, cb.trail), buildPass: pp.periodPass === true, buildNetR: isNumB(pp.NetR) ? pp.NetR : 0, buildEndFund: bef, buildMaxDD: buildMaxDDOf(cb), passCount: isNumB(pp.passCount) ? pp.passCount : 0, profitableCoins: prof, medianNetR: medianOf(nets), worstNetR: Math.min.apply(null, nets) };
+  }
+  function gridCenterOf(strategy){
+    // ERROR 2 FIX: tanggapin yung DEDUPED grid. BASE_GRID pag na-dedupe, sl length 1 lang — hindi 3. Kaya yung dating length-3 requirement, null lagi, baseCenter null lagi.
+    // length 1 -> yun na yung center. length 3 -> gitna yung center. Walang bracket syntax dito para buo yung makita sa paste.
+    var g = strategy && strategy.grid;
+    if(!g || !Array.isArray(g.sl) || !Array.isArray(g.tp) || !Array.isArray(g.trail)) return null;
+    function centerOf(a){ if(!a.length) return null; if(a.length === 1) return a.at(0); return a.at(Math.floor(a.length / 2)); }
+    var cSl = centerOf(g.sl), cTp = centerOf(g.tp), cTr = centerOf(g.trail);
+    if(cSl === null || cTp === null || cTr === null) return null;
+    return { sl: cSl, tp: cTp, trail: cTr };
+  }
+  // STABILITY RANKING (bago): BUILD-only. Sort: passCount desc -> profitableCoins desc -> medianNetR desc -> worstNetR desc -> key asc. Walang VALIDATE/ROBUSTNESS/FINAL dito.
+  function stabilityRank(combos){
+    var ranked = [];
+    for(var si2 = 0; si2 < combos.length; si2++){ var oneCb = combos.at(si2); // ERROR 1 FIX: ISA lang na combo — combos.at(si2), yung pang-si2 sa loop. HINDI buong combos array. Walang bracket syntax dito para buo yung makita sa paste. Pag buong array yung pinasa, buildMetrics walang perPeriod.BUILD, complete=false lagi, ranked empty lagi.
+      var mm2 = buildMetrics(oneCb); if(mm2.complete) ranked.push({ cb: oneCb, m: mm2 }); }
+    ranked.sort(function(a, b){
+      if(a.m.passCount !== b.m.passCount) return b.m.passCount - a.m.passCount;
+      if(a.m.profitableCoins !== b.m.profitableCoins) return b.m.profitableCoins - a.m.profitableCoins;
+      if(a.m.medianNetR !== b.m.medianNetR) return b.m.medianNetR - a.m.medianNetR;
+      if(a.m.worstNetR !== b.m.worstNetR) return b.m.worstNetR - a.m.worstNetR;
+      return a.m.key < b.m.key ? -1 : 1;
+    });
+    return ranked;
+  }
+  // TOP 3 — tig-isa, hindi combined score. C1 = Profit #1 (BUILD End Fund), C2 = Stability #1 (passCount -> profitable -> median -> worst), C3 = Lowest BUILD MaxDD #1. Pag pare-pareho, dedupe.
+  function isBetterStability(a, b){
+    if(a.passCount !== b.passCount) return a.passCount > b.passCount;
+    if(a.profitableCoins !== b.profitableCoins) return a.profitableCoins > b.profitableCoins;
+    if(a.medianNetR !== b.medianNetR) return a.medianNetR > b.medianNetR;
+    if(a.worstNetR !== b.worstNetR) return a.worstNetR > b.worstNetR;
+    return a.key < b.key;
+  }
+  function top3Centers(combos){
+    var c1 = null, c2 = null, c3 = null;
+    for(var i = 0; i < combos.length; i++){
+      var cb = combos[i];
+      var m = buildMetrics(cb);
+      if(!m.complete) continue;
+      if(!c1 || m.buildEndFund > buildMetrics(c1).buildEndFund || (m.buildEndFund === buildMetrics(c1).buildEndFund && m.key < buildMetrics(c1).key)) c1 = cb;
+      if(!c2 || isBetterStability(m, buildMetrics(c2))) c2 = cb;
+      if(!c3 || m.buildMaxDD < buildMetrics(c3).buildMaxDD || (m.buildMaxDD === buildMetrics(c3).buildMaxDD && m.key < buildMetrics(c3).key)) c3 = cb;
+    }
+    var out = [], seen = {};
+    var picks = [{ cb: c1, kind: "C1 Profit" }, { cb: c2, kind: "C2 Stability" }, { cb: c3, kind: "C3 Lowest MaxDD" }];
+    for(var j = 0; j < picks.length; j++){
+      if(!picks[j].cb) continue;
+      var k = comboKey(picks[j].cb.sl, picks[j].cb.tp, picks[j].cb.trail);
+      if(seen[k]) continue; // dedupe — pag pare-pareho sila, isang beses lang.
+      seen[k] = true;
+      out.push({ cb: picks[j].cb, m: buildMetrics(picks[j].cb), kind: picks[j].kind });
+    }
+    return out;
+  }
+  // Neighborhood Check — existing 3x3 MIX grid lang. Sentro na BUILD NetR > 0 pero < 1/3 ng katabi ang BUILD PASS -> ISOLATED. Hindi pwedeng maging MIX center. Mananatili sa report.
+  function neighborhoodCheck(gridResults){
+    var iso = {};
+    for(var gi = 0; gi < gridResults.length; gi++){
+      var gr = gridResults[gi];
+      if(!gr.center) continue;
+      var cKey = comboKey(gr.center.sl, gr.center.tp, gr.center.trail);
+      var centerCb = null, neighbors = [];
+      for(var ci = 0; ci < gr.combos.length; ci++){
+        var cb = gr.combos[ci];
+        if(comboKey(cb.sl, cb.tp, cb.trail) === cKey) centerCb = cb; else neighbors.push(cb);
+      }
+      if(!centerCb || !neighbors.length) continue;
+      var cM = buildMetrics(centerCb);
+      if(!cM.complete || !(cM.buildNetR > 0)) continue;
+      var nPass = 0;
+      for(var ni = 0; ni < neighbors.length; ni++){ var nM = buildMetrics(neighbors[ni]); if(nM.complete && nM.buildPass) nPass++; }
+      if(nPass / neighbors.length < 1 / 3){ iso[cKey] = { center: gr.center, neighborsTotal: neighbors.length, neighborsPass: nPass }; }
+    }
+    return iso;
+  }
+  // BUILD-ONLY display. Walang VALIDATE / ROBUSTNESS / FINAL dito.
+  function fmtTop(t, label){
+    if(!t) return label + ": (wala)";
+    var m = buildMetrics(t);
+    if(!m.complete) return label + ": SL " + t.sl + " / TP " + t.tp + " / Trail " + String(t.trail) + " | DATA INCOMPLETE";
+    return label + ": SL " + t.sl + " / TP " + t.tp + " / Trail " + String(t.trail) + " | BUILD End Fund: " + fmtNum(m.buildEndFund) + " | BUILD " + m.passCount + "/5 " + (m.buildPass ? "PASS" : "FAIL") + " | BUILD NetR: " + fmtNum(m.buildNetR) + " | BUILD MaxDD: " + fmtNum(m.buildMaxDD) + " | Stability: passCount " + m.passCount + " / profitable " + m.profitableCoins + "/5 / median " + fmtNum(m.medianNetR) + " / worst " + fmtNum(m.worstNetR);
+  }
+  function perCoinLine(cb, period){
+    var pp = cb && cb.perPeriod ? cb.perPeriod[period] : null;
+    if(!pp) return period + ": (wala)";
+    var parts = [];
+    for(var i = 0; i < HUNT_COINS.length; i++){ var c = HUNT_COINS[i]; var s = pp[c]; parts.push(c + " " + (s && s.coinPass === true ? "PASS" : "FAIL")); }
+    return period + " passCount " + (isNumB(pp.passCount) ? pp.passCount : "?") + "/5 (" + (pp.periodPass === true ? "PASS" : "FAIL") + ") | per-coin: " + parts.join(", ");
+  }
+  function buildMixGrid(top1, lockedSL){
+    var tpC = top1.tp, trC = top1.trail;
+    var tp0 = round2(tpC - 0.25); if(tp0 <= 0) tp0 = 0.25;
+    var tp = [tp0, round2(tpC), round2(tpC + 0.25)];
+    var trail;
+    if(trC === null || trC === undefined){ trail = [null, null, null]; }
+    else { var tr0 = round2(trC - 0.05); if(tr0 < 0.05) tr0 = 0.05; trail = [tr0, round2(trC), round2(trC + 0.05)]; }
+    return { sl: [lockedSL, lockedSL, lockedSL], tp: tp, trail: trail };
+  }
+  function mixQACheck(newStrat, baseStrat){
+    var errs = [];
+    var g = newStrat.grid || {};
+    if(!Array.isArray(g.sl) || g.sl.length !== 3) errs.push("grid.sl hindi array ng 3");
+    if(!Array.isArray(g.tp) || g.tp.length !== 3) errs.push("grid.tp hindi array ng 3");
+    if(!Array.isArray(g.trail) || g.trail.length !== 3) errs.push("grid.trail hindi array ng 3");
+    function chkArr(a, name, min){
+      if(!Array.isArray(a)) return;
+      for(var i = 0; i < a.length; i++){
+        if(a[i] === null && name === "trail") continue;
+        if(!isNumB(a[i]) || a[i] < min) errs.push(name + "[" + i + "] invalid: " + String(a[i]));
+      }
+    }
+    chkArr(g.sl, "sl", 0.01); chkArr(g.tp, "tp", 0.01); chkArr(g.trail, "trail", 0);
+    if(newStrat.timeframe !== baseStrat.timeframe) errs.push("timeframe nagbago");
+    if(newStrat.signal !== baseStrat.signal) errs.push("signal nagbago");
+    if(newStrat.lookback !== baseStrat.lookback) errs.push("lookback nagbago");
+    if(newStrat.trend !== baseStrat.trend) errs.push("trend nagbago");
+    if(newStrat.session !== baseStrat.session) errs.push("session nagbago");
+    if(JSON.stringify(newStrat.coins || []) !== JSON.stringify(baseStrat.coins || [])) errs.push("coins nagbago");
+    return { pass: errs.length === 0, errors: errs };
+  }
+  function runHuntDirect(strategy){
+    var hunt = getHunt();
+    if(!hunt || typeof hunt.runHunt !== "function"){ log("AUTO RUN LOOP — DJTECH_HUNT.runHunt hindi nakita."); return null; }
+    // PAMPABILIS: HUNT RESULT CACHE — key = strategy (grid + session + lookback + trend + lahat) + candles (candleCacheId) + determinism hash + config. Deterministic yung HUNT: same inputs = same result (same combos 9, same TOP 1, same End Fund, same hash). Pag HIT, hindi na tatawagin si Hunt.js — kaya 0 M30 conversion (43,080) + 0 BUILD compute (9 combos). Pag MISS, compute + i-cache.
+    // M30 NOTE: yung M30 conversion mismo, nasa loob ng Hunt.js (hindi sa Newbuilder.js). Hindi ko ginalaw Hunt.js (1 file lang). Ang ni-cache ko, yung BUONG HUNT result — kaya pag same grid ulit, hindi na magco-convert ng M30 ulit AT hindi na magco-compute ng BUILD ulit. Sa UNANG compute ng isang grid (CACHE MISS), Hunt.js pa rin yung nagco-convert ng M30. Para ma-cache yung M30 sa loob ng Hunt.js (1x lang kada HUNT call, reuse sa 9 combos), kailangan galawin Hunt.js — hiwalay na task yun.
+    var hKey = "";
+    try{ hKey = JSON.stringify(strategy || {}) + "|candleCacheId=" + candleCacheId + "|detHash=" + (lastDetHash || "") + "|config=" + JSON.stringify(lastConfig || {}); }catch(e){ hKey = ""; }
+    if(hKey && huntResultCache[hKey]){
+      log("CACHE HIT — HUNT result (grid " + JSON.stringify((strategy && strategy.grid) || {}) + "). Hindi na nag-HUNT ulit. M30 + BUILD, ni-reuse. Same result, same End Fund.");
+      var cachedOut = deepCloneKeepFn(huntResultCache[hKey]); // Exact copy (pinapanatili Infinity/NaN, hindi tulad ng JSON) — hindi yung cached object mismo, para hindi ma-pollute yung cache.
+      if(cachedOut && Array.isArray(cachedOut.combos)) cachedOut.combos = dedupeCombos(cachedOut.combos);
+      return cachedOut;
+    }
+    try{
+      // HUNT GRID SOURCE: yung strategy na ipinapasa dito, clone lang. Yung naka-store na lastStrategy (Strategy.json grid, galing PRE), hindi kailanman pinapasa by reference, hindi kailanman minu-mutate.
+      // V8 BUG FIX 2: IISANG HUNT PATH — manual HUNT at AUTO RUN Round 1, dito pareho dumadaan. Lahat ng input, deep-clone — hindi pwedeng ma-mutate ni Hunt yung shared state (lastCandles, lastConfig, lastPreResult, window.DJTECH_SIGNAL / SYSTEM), kaya order-independent: HUNT muna o AUTO RUN muna, same result.
+      var hr = hunt.runHunt({ candles: deepCloneKeepFn(lastCandles), strategy: deepCloneKeepFn(strategy), signal: deepCloneKeepFn(window.DJTECH_SIGNAL), system: deepCloneKeepFn(window.DJTECH_SYSTEM), config: deepCloneKeepFn(lastConfig), coins: HUNT_COINS.slice(), pre: deepCloneKeepFn(lastPreResult) });
+      if(hr && Array.isArray(hr.combos)) hr.combos = dedupeCombos(hr.combos); // V8 BUG FIX: 1 combo = 1 beses lang.
+      if(hKey && hr && typeof hr === "object"){
+        var cacheKeys = Object.keys(huntResultCache);
+        if(cacheKeys.length >= 50){ huntResultCache = {}; log("HUNT RESULT CACHE, puno (50 entries), ni-clear. Susunod na same grid, CACHE MISS ulit (compute ulit, tama pa rin)."); } // Safety valve — hindi lumobo yung memory.
+        huntResultCache[hKey] = deepCloneKeepFn(hr); // Pristine copy sa cache — hindi yung object na ibabalik sa caller, para hindi ma-pollute.
+        log("CACHE MISS — HUNT result (grid " + JSON.stringify((strategy && strategy.grid) || {}) + "). Nag-compute, ni-cache para sa susunod na same grid.");
+      }
+      return hr;
+    }catch(e){ log("AUTO RUN LOOP — HUNT error: " + (e && e.message ? e.message : e)); return null; }
+  }
+  function shortStopLabel(reason, status, dataIncomplete){
+    // 1BOX FIX: stop reason, SHORT lang para sa 4-line summary (LOG box). Display lang — yung totoong stopReason, buo pa rin sa lastAutoText.
+    if(dataIncomplete) return "DATA INCOMPLETE";
+    var r = reason || "";
+    if(r.indexOf("same na sa lumang grid") >= 0) return "same grid";
+    if(r.indexOf("same na sa lumang TOP 1") >= 0) return "same TOP 1";
+    if(r.indexOf("max 5 rounds") >= 0) return "max rounds";
+    if(r.indexOf("FINAL PASS FOUND") >= 0) return "FINAL PASS FOUND";
+    if(r.indexOf("walang FINAL PASS") >= 0) return "no FINAL PASS";
+    if(r.indexOf("walang valid center") >= 0) return "no valid grid";
+    if(r.indexOf("walang combos") >= 0) return "no combos";
+    if(r.indexOf("walang TOP 3") >= 0) return "no TOP 3";
+    if(r.indexOf("DATA INCOMPLETE") >= 0) return "DATA INCOMPLETE";
+    if(r) return r;
+    return "(wala)";
+  }
+  async function runAuto(){
+    if(huntBusy){ return false; } // 1BOX-FIX2: busy log, tinanggal — LOG box, 4-line SUMMARY + 1 DONE lang.
+    huntBusy = true;
+    autoRunning = true; // 1BOX-FIX3: AUTO RUN yung may-ari ng ISANG STATUS LINE habang tumatakbo siya — setPre, hindi ni-overwrite.
+    try{
+      var runId = "AUTO-" + new Date().toISOString().replace(/[:.]/g, "-");
+      // 1BOX-FIX2: START log, tinanggal — LOG box, 4-line SUMMARY + 1 DONE lang.
+      setHunt("idle", "AUTO RUN TUMATAKBO... PRE → Round 1/5"); // 1BOX-FIX3: AUTO RUN TUMATAKBO... Round X/5 format.
+      // 1BOX-FIX2: HUNT box, HINDI ni-overwrite ng AUTO RUN TUMATAKBO. TOP 1 lang lagi. Status, nasa status label lang.
+      await new Promise(function(res){ setTimeout(res, 50); });
+      // PRE 1 BESES LANG: pag PRE PASS na + may candles na sa memory, reuse. Pag hindi pa, runPre() 1 beses.
+      if(!prePassed || !lastCandles || !lastCandles.length || !lastStrategy){
+        var preOk = false;
+        try{ preOk = await runPre(); }catch(e){ preOk = false; } // 1BOX-FIX2: PRE error log, tinanggal — LOG box, 4-line SUMMARY + 1 DONE lang.
+        if(!preOk || !prePassed){
+          setHunt("fail", "AUTO RUN TAPOS — PRE FAIL | rounds 0/5"); // 1BOX-FIX3: DONE format — TAPOS, hindi TUMATAKBO.
+          // 1BOX-FIX2: HUNT box, HINDI ni-overwrite ng AUTO RUN PRE FAIL. TOP 1 lang lagi. PRE FAIL, nasa status label lang (walang log() dito).
+          return false;
+        }
+      } // 1BOX-FIX2: PRE PASS reuse log, tinanggal — LOG box, 4-line SUMMARY + 1 DONE lang.
+      var baseStrategy = huntStrategy(lastStrategy); // V8 BUG FIX: Round 1, BASE Strategy14 grid lang.
+      var lockedSL = baseStrategy.grid.sl.at(0); // sl.at(0) — same value, walang bracket syntax para buo sa paste.
+      var baseCenter = gridCenterOf(baseStrategy);
+      var rounds = 0, stopReason = "", autoStatus = "RUNNING";
+      var stoppedByUser = false; // HOOK: STOPPED BY USER — screening, hindi mag-o-overwrite (tingnan yung guard bago mag-sumLines).
+      var prevTop1Key = null, sameStreak = 0;
+      var shortlist = [], shortlistKeys = {};
+      var dataIncomplete = false; // DATA INCOMPLETE = hiwalay na status. Hinto, ni-skip yung screening. Hindi NO FINAL PASS FOUND.
+      var frozenCombos = {}; // key -> BUONG combo object (kasama perPeriod), deep-copy nung oras na ni-shortlist. Dito lang magbabasa yung SCREENING — hindi sa latest HUNT result.
+      var roundLines = [];
+      var round1Result = null; // 1BOX FIX: Round 1 HUNT result (BASE grid) — pang-render ng HUNT box = TOP 1 + lastHuntText (full HUNT report) pag AUTO RUN DONE. HINDI ni-overwrite ng AUTO RUN summary.
+      var lastMerged = null, lastTestedGrid = null, lastTestedRound = 0, autoFinalStrategy = null;
+      var roundCenters = null; // null = Round 1, gamitin yung base grid mismo.
+      // 1BOX-FIX2: SEARCH PHASE log, tinanggal — LOG box, 4-line SUMMARY + 1 DONE lang.
+      // ================= PHASE 1: SEARCH (BUILD lang) =================
+      while(rounds < 5){
+        rounds++;
+        // HOOK — DJTECH_CONTROL: PAUSE / STOP / SLEEPMODE. 3 linya lang. Hindi ginalaw yung HUNT compute / Pass / grid / cache / Monthly Income / COPY / fetch. (Hook, pagkatapos ng rounds++ — kaya PAUSE sa Round 3/5 -> CONTINUE -> Round 4/5, hindi Round 1.)
+        while(window.DJTECH_CONTROL && window.DJTECH_CONTROL.state && window.DJTECH_CONTROL.state.pause && !window.DJTECH_CONTROL.state.stop){ await new Promise(function(r){ setTimeout(r, 200); }); }
+        if(window.DJTECH_CONTROL && window.DJTECH_CONTROL.state && window.DJTECH_CONTROL.state.stop){ autoStatus = "STOPPED BY USER"; stopReason = "STOPPED BY USER"; stoppedByUser = true; break; }
+        if(window.DJTECH_CONTROL && window.DJTECH_CONTROL.state && window.DJTECH_CONTROL.state.sleep){ window.DJTECH_CONTROL.state.sleep = false; window.DJTECH_CONTROL.state.sleepReason = ""; if(window.DJTECH_CONTROL.render) window.DJTECH_CONTROL.render(); continue; }
+        var gridStrategies = [];
+        var roundGrids = []; // DB SAVE — OPTION C: LAHAT ng grids na ni-HUNT NGAYONG round. Bagong empty array kada round (nasa loob ng while loop) — hindi pwedeng humalo yung Round 2 sa Round 3. Round 1: 1 entry (BASE grid). Round 2-5: hanggang 3 entries (1 grid per center).
+        var centersUsedKeys = [];
+        if(rounds === 1){
+          gridStrategies.push({ strategy: cloneStrategy(baseStrategy), center: baseCenter });
+          roundGrids.push(JSON.parse(JSON.stringify(baseStrategy.grid))); // DB SAVE — OPTION C: Round 1, BASE grid branch — 1 push. Deep-copy, para hindi ma-mutate ng next round.
+          if(baseCenter) centersUsedKeys.push(comboKey(baseCenter.sl, baseCenter.tp, baseCenter.trail));
+        } else {
+          for(var ci = 0; ci < roundCenters.length; ci++){
+            var ng = buildMixGrid(roundCenters[ci], lockedSL);
+            var ns = cloneStrategy(baseStrategy); ns.grid = ng;
+            var qa = mixQACheck(ns, baseStrategy);
+            if(!qa.pass){ continue; } // 1BOX-FIX2: MIX QA FAIL log, tinanggal — LOG box, 4-line SUMMARY + 1 DONE lang.
+            gridStrategies.push({ strategy: ns, center: roundCenters[ci] });
+            roundGrids.push(JSON.parse(JSON.stringify(ng))); // DB SAVE — OPTION C: Round 2-5, MIX center loop — 1 push per center, pag QA PASS lang (yung ni-HUNT lang yung naka-record). Deep-copy, para hindi ma-mutate ng next center.
+            centersUsedKeys.push(comboKey(roundCenters[ci].sl, roundCenters[ci].tp, roundCenters[ci].trail));
+          }
+        }
+        if(!gridStrategies.length){
+          stopReason = "SEARCH Round " + rounds + ": walang valid center grid (MIX QA FAIL lahat)"; autoStatus = "NO FINAL PASS FOUND";
+          break;
+        }
+        // 1BOX-FIX2: SEARCH Round log, tinanggal — LOG box, 4-line SUMMARY + 1 DONE lang.
+        setHunt("idle", "AUTO RUN TUMATAKBO... Round " + rounds + "/5"); // 1BOX-FIX3: AUTO RUN TUMATAKBO... Round X/5 format.
+        await new Promise(function(res){ setTimeout(res, 50); });
+        var gridResults = [];
+        var merged = [], mergedKeys = {};
+        for(var gi = 0; gi < gridStrategies.length; gi++){
+          var gs = gridStrategies[gi];
+          // BUG 2 FIX: lastTestedGrid, deep-copy nung grid na TALAGANG ni-HUNT ngayon. I-update kada HUNT call, hindi kada round, hindi galing sa lastStrategy.
+          lastTestedGrid = (gs.strategy && gs.strategy.grid) ? JSON.parse(JSON.stringify(gs.strategy.grid)) : null;
+          lastTestedRound = rounds;
+          var nr = runHuntDirect(gs.strategy);
+          if(!nr || !nr.combos || !nr.combos.length){ continue; } // 1BOX-FIX2: walang-combos log, tinanggal — LOG box, 4-line SUMMARY + 1 DONE lang.
+          if(rounds === 1 && !round1Result) round1Result = nr; // 1BOX FIX: Round 1 lang (BASE grid) — pang-HUNT box TOP 1 + lastHuntText.
+          gridResults.push({ center: gs.center, strategy: gs.strategy, combos: nr.combos });
+          for(var cj = 0; cj < nr.combos.length; cj++){
+            var cb = nr.combos[cj];
+            var ck = comboKey(cb.sl, cb.tp, cb.trail);
+            if(!mergedKeys[ck]){ mergedKeys[ck] = true; merged.push(cb); }
+          }
+        }
+        if(!merged.length){
+          stopReason = "SEARCH Round " + rounds + ": walang combos"; autoStatus = "NO FINAL PASS FOUND";
+          break;
+        }
+        // DATA INCOMPLETE check — BUILD per-coin lang. Pag kulang, hinto, walang estimate.
+        var incomplete = null;
+        for(var di = 0; di < merged.length; di++){ if(!buildMetrics(merged[di]).complete){ incomplete = merged[di]; break; } }
+        if(incomplete){
+          stopReason = "DATA INCOMPLETE — walang per-coin BUILD NetR para sa combo SL " + incomplete.sl + " / TP " + incomplete.tp + " / Trail " + String(incomplete.trail) + ". Hindi nag-Stability Ranking, hindi nag-estimate.";
+          autoStatus = "DATA INCOMPLETE";
+          dataIncomplete = true;
+          lastMerged = { pass: false, errors: [], logs: [], combos: merged, top10: [], candles: lastCandles ? lastCandles.length : 0, combo_count: merged.length };
+          // V8 BUG FIX 3: lastHuntResult, HINDI ni-overwrite ng AUTO RUN — manual HUNT lang yung nagsa-set nito. Kaya COPY HUNT, HUNT result lang lagi, hindi MIX.
+          break;
+        }
+        var stabilityOrdered = stabilityRank(merged); // STEP 2 STABILITY — BUILD-only ranking, bago Neighborhood.
+        var iso = neighborhoodCheck(gridResults); // STEP 3 NEIGHBORHOOD / ISOLATED — ISOLATED, hindi MIX center.
+        // TOP 3 = C1 Profit + C2 Stability + C3 Lowest BUILD MaxDD, dedupe. ISOLATED, hindi kasama (hindi MIX center).
+        var eligible = merged.filter(function(cb){ return !iso[comboKey(cb.sl, cb.tp, cb.trail)]; });
+        var top3 = top3Centers(eligible);
+        // DB SAVE — PER-ROUND (OPTION C): sa loob ng loop, pagkatapos ng top3, bago mag-desisyon kung tutuloy o titigil. Kahit empty yung top3, save pa rin (top1 = null) — natapos yung HUNT ng round na yun, may saysay pa rin yung record.
+        // Fire-and-forget — HINDI await, HINDI hihinto yung AUTO RUN pag mabagal/walang DB. Guard + try/catch — pag hindi naka-load yung DbSave.js, skip lang, walang save, walang log, walang fail log.
+        // 7 fields lang, bagong object literal — WALANG status, stopReason, screeningCount, finalPassCount. grids = LAHAT ng grids na ni-HUNT ngayong round (roundGrids, deep-copy). top1 = C1 Profit ng round na to (top3[0], C1 lagi yung una).
+        if(typeof saveAutoRunRound === "function"){
+          try{
+            var _dbTop3 = [];
+            for(var _dbi = 0; _dbi < top3.length; _dbi++){ var _dbT = top3[_dbi]; _dbTop3.push({ kind: _dbT.kind, sl: _dbT.cb.sl, tp: _dbT.cb.tp, trail: _dbT.cb.trail }); }
+            var _dbTop1 = top3.length ? top3[0].cb : null;
+            var _dbTop1EF = _dbTop1 ? buildEndFundOf(_dbTop1) : null;
+            saveAutoRunRound({
+              runId: runId,
+              round: rounds,
+              grids: JSON.parse(JSON.stringify(roundGrids)),
+              top1: _dbTop1 ? { sl: _dbTop1.sl, tp: _dbTop1.tp, trail: _dbTop1.trail, buildEndFund: _dbTop1EF } : null,
+              top3: _dbTop3,
+              determinismHash: lastDetHash || "",
+              savedAt: new Date().toISOString()
+            });
+          }catch(e){ /* hook mismo nag-fail — hindi pwedeng mag-crash yung AUTO RUN, hindi pwedeng mag-throw */ }
+        }
+        var bpCount = 0; for(var bc = 0; bc < merged.length; bc++){ if(buildMetrics(merged[bc]).buildPass) bpCount++; }
+        var rLine = "SEARCH ROUND " + rounds + ": combos " + merged.length + " (max " + (gridStrategies.length * 9) + ") | BUILD PASS " + bpCount + " | centers " + gridStrategies.length;
+        for(var tli = 0; tli < top3.length; tli++){ rLine += " | " + fmtTop(top3[tli].cb, top3[tli].kind); }
+        var isoKeys = [];
+        for(var ik in iso){ if(Object.prototype.hasOwnProperty.call(iso, ik)) isoKeys.push(ik); }
+        if(isoKeys.length) rLine += " | ISOLATED (hindi MIX center): " + isoKeys.join(", ");
+        roundLines.push(rLine);
+        // 1BOX-FIX2: rLine log, tinanggal — rLine, sa lastAutoText lang (sumLines), hindi sa log().
+        // Shortlist: TOP 3 value copies (frozen values, hindi reference) + BUONG combo object (deep-copy, kasama perPeriod) nung oras na ni-shortlist — para hindi ma-miss yung Round 1-3 candidates sa screening.
+        for(var si = 0; si < top3.length; si++){
+          var sc = top3[si].cb;
+          var sKey = comboKey(sc.sl, sc.tp, sc.trail);
+          if(!shortlistKeys[sKey]){ shortlistKeys[sKey] = true; shortlist.push({ sl: sc.sl, tp: sc.tp, trail: sc.trail }); frozenCombos[sKey] = JSON.parse(JSON.stringify(sc)); }
+        }
+        // Last merged result — pang-display lang sa dulo (pagkatapos ma-freeze).
+        lastMerged = { pass: false, errors: [], logs: [], combos: merged, top10: merged.filter(function(c){ return (c.Trades || 0) >= 50; }).slice().sort(function(a, b){ var eaM = buildEndFundOf(a), ebM = buildEndFundOf(b); return (ebM === null ? 0 : ebM) - (eaM === null ? 0 : eaM); }).slice(0, 10), candles: lastCandles ? lastCandles.length : 0, combo_count: merged.length };
+        // V8 BUG FIX 3: lastHuntResult, HINDI ni-overwrite ng AUTO RUN MIX loop — manual HUNT lang.
+        if(!top3.length){
+          stopReason = "SEARCH Round " + rounds + ": walang TOP 3 centers (lahat ISOLATED o walang combos)"; autoStatus = "NO FINAL PASS FOUND";
+          break;
+        }
+        var top1 = top3[0].cb; // TOP 1 = C1 Profit (top3[0], C1 lagi yung una).
+        if(topKey(top1) === prevTop1Key){ sameStreak++; } else { sameStreak = 0; }
+        prevTop1Key = topKey(top1);
+        if(sameStreak >= 2){ stopReason = "bagong TOP 1 same na sa lumang TOP 1, 2 beses sunod"; autoStatus = "SAFETY STOP"; break; }
+        var nextCenterKeys = [];
+        for(var nk = 0; nk < top3.length; nk++){ nextCenterKeys.push(comboKey(top3[nk].cb.sl, top3[nk].cb.tp, top3[nk].cb.trail)); }
+        nextCenterKeys.sort();
+        var usedSorted = centersUsedKeys.slice().sort();
+        if(JSON.stringify(nextCenterKeys) === JSON.stringify(usedSorted)){ stopReason = "bagong grid same na sa lumang grid"; autoStatus = "SAFETY STOP"; break; }
+        if(rounds >= 5){ stopReason = "max 5 rounds"; autoStatus = "NO FINAL PASS FOUND"; break; }
+        roundCenters = [];
+        for(var rc = 0; rc < top3.length; rc++){ var tcb = top3[rc].cb; roundCenters.push({ sl: tcb.sl, tp: tcb.tp, trail: tcb.trail }); }
+        // 1BOX-FIX2: MIXING log, tinanggal — LOG box, 4-line SUMMARY + 1 DONE lang.
+      }
+      // ================= PHASE 2: FREEZE =================
+      // 1BOX-FIX2: SEARCH TAPOS log, tinanggal — LOG box, 4-line SUMMARY + 1 DONE lang.
+      // ================= PHASE 3: SCREENING (frozen candidates lang) =================
+      var screenLines = [];
+      var bestPass = null;
+      var finalPassCount = 0; // 1BOX FIX: bilang ng FINAL PASS sa SCREENING — para sa 4-line summary (LOG box). Display lang, hindi binabago yung Pass logic.
+      if(dataIncomplete){
+        screenLines.push("SCREENING: ni-skip — DATA INCOMPLETE. Hinto, hindi nag-screening, hindi nag-estimate."); // 1BOX-FIX2: SCREENING skip log, tinanggal — nasa lastAutoText lang.
+      }
+      for(var fi = 0; fi < shortlist.length && !dataIncomplete; fi++){
+        var cand = shortlist[fi];
+        var cKey = comboKey(cand.sl, cand.tp, cand.trail);
+        var ccb = frozenCombos[cKey]; // frozen copy nung oras na ni-shortlist — hindi latest HUNT result.
+        if(!ccb){ var missLine = "SCREEN " + (fi + 1) + ": SL " + cand.sl + " / TP " + cand.tp + " / Trail " + String(cand.trail) + " — walang frozen combo (hindi ma-screen)."; screenLines.push(missLine); continue; } // 1BOX-FIX2: missLine log, tinanggal — missLine, sa lastAutoText lang (screenLines), hindi sa log().
+        var sp = screenFinalPass(ccb);
+        var bM = buildMetrics(ccb);
+        var sLine = "SCREEN " + (fi + 1) + ": SL " + cand.sl + " / TP " + cand.tp + " / Trail " + String(cand.trail) + " | BUILD End Fund: " + fmtNum(bM.complete ? bM.buildEndFund : 0) + " | BUILD " + passCountOf(ccb, "BUILD") + "/5 " + (sp.buildPass ? "PASS" : "FAIL") + " | VALIDATE " + passCountOf(ccb, "VALIDATE") + "/5 " + (sp.validatePass ? "PASS" : "FAIL") + " | ROBUSTNESS " + passCountOf(ccb, "ROBUSTNESS") + "/5 " + (sp.robustnessPass ? "PASS" : "FAIL") + " | RUIN: " + (sp.ruin ? "YES" : "NO") + " | FINAL PASS: " + (sp.finalPass ? "YES" : "NO");
+        screenLines.push(sLine);
+        // 1BOX-FIX2: sLine log, tinanggal — sLine, sa lastAutoText lang (screenLines), hindi sa log().
+        if(sp.finalPass){
+          finalPassCount++; // 1BOX FIX: bilang lang, para sa 4-line summary.
+          var befS = buildEndFundOf(ccb);
+          if(befS !== null && (!bestPass || befS > buildEndFundOf(bestPass))){ bestPass = ccb; }
+        }
+      }
+      var passStrategy = null;
+      if(dataIncomplete){
+        autoStatus = "DATA INCOMPLETE";
+        // stopReason naka-set na sa DATA INCOMPLETE message. Hindi ni-screen, hindi ni-overwrite sa NO FINAL PASS FOUND.
+        // BUG 3 FIX: hindi na ginagalaw yung lastStrategy — mananatili yung Strategy.json grid para sa susunod na manual HUNT.
+      } else if(bestPass){
+        autoStatus = "FINAL PASS FOUND";
+        stopReason = stopReason ? ("SEARCH: " + stopReason + " | SCREENING: FINAL PASS FOUND") : "FINAL PASS FOUND";
+        // FINAL STRATEGY: yung frozen candidate mismo. Grid = candidate x3 (dedupe sa Hunt -> 1 combo; length-3 arrays para sa Pre).
+        passStrategy = cloneStrategy(baseStrategy);
+        passStrategy.grid = { sl: [bestPass.sl, bestPass.sl, bestPass.sl], tp: [bestPass.tp, bestPass.tp, bestPass.tp], trail: [bestPass.trail, bestPass.trail, bestPass.trail] };
+        autoFinalStrategy = passStrategy; // BUG 3 FIX: memory lang, hindi lastStrategy. Yung susunod na manual HUNT, Strategy.json grid pa rin.
+      } else {
+        autoStatus = "NO FINAL PASS FOUND";
+        stopReason = stopReason ? (stopReason + " | SCREENING: walang FINAL PASS") : "SCREENING: walang FINAL PASS";
+        // BUG 3 FIX: hindi na ginagalaw yung lastStrategy — mananatili yung Strategy.json grid para sa susunod na manual HUNT.
+      }
+      if(stoppedByUser){ autoStatus = "STOPPED BY USER"; stopReason = "STOPPED BY USER"; autoFinalStrategy = null; } // HOOK: screening, hindi mag-o-overwrite ng STOPPED BY USER. Final strategy, hindi rin ma-store (STOP = hinto).
+      // 1BOX FIX: FINAL DISPLAY — sumLines (buong AUTO RUN summary), naka-store lang sa lastAutoText (hindi ina-append sa HUNT/Right box). HUNT box + Right box, TOP 1 lang lagi (renderHuntResult, Round 1). 4-line summary lang, sa LOG box.
+      var sumLines = [];
+      sumLines.push("");
+      sumLines.push("AUTO RUN — BUILD-ONLY SEARCH + FREEZE + SCREENING — DONE");
+      sumLines.push("Test run ID: " + runId);
+      sumLines.push("Determinism hash: " + (lastDetHash || ("FAIL — " + (lastDetError || "walang hash"))));
+      sumLines.push("AUTO RUN status: " + autoStatus + " | search rounds: " + rounds + " / 5 | stop: " + (stopReason || "(wala)"));
+      sumLines.push("SEARCH PHASE (BUILD lang — VALIDATE / ROBUSTNESS / FINAL, hindi binasa habang nagmi-MIX):");
+      for(var ri = 0; ri < roundLines.length; ri++){ sumLines.push("  " + roundLines[ri]); }
+      sumLines.push("FROZEN SHORTLIST (" + shortlist.length + " candidate(s), values lang, hindi reference):");
+      for(var fli = 0; fli < shortlist.length; fli++){ sumLines.push("  SL " + shortlist[fli].sl + " / TP " + shortlist[fli].tp + " / Trail " + String(shortlist[fli].trail)); }
+      sumLines.push("SCREENING PHASE (VALIDATE / ROBUSTNESS, frozen candidates lang):");
+      for(var sli = 0; sli < screenLines.length; sli++){ sumLines.push("  " + screenLines[sli]); }
+      if(bestPass){
+        sumLines.push("BEST FINAL PASS: SL " + bestPass.sl + " / TP " + bestPass.tp + " / Trail " + String(bestPass.trail));
+        sumLines.push("  BUILD End Fund: " + fmtNum(buildEndFundOf(bestPass)) + " | Overall End Fund: " + fmtNum(bestPass.equityEnd) + " | RUIN: " + (bestPass.ruin ? "YES" : "NO"));
+        sumLines.push("  " + perCoinLine(bestPass, "BUILD"));
+        sumLines.push("  " + perCoinLine(bestPass, "VALIDATE"));
+        sumLines.push("  " + perCoinLine(bestPass, "ROBUSTNESS"));
+        var fpp = bestPass.perPeriod ? bestPass.perPeriod.FINAL : null;
+        sumLines.push("  FINAL (report-only, hindi kasama sa PASS): passCount " + (fpp && isNumB(fpp.passCount) ? fpp.passCount : "?") + "/5 | End Fund: " + fmtNum(fpp && isNumB(fpp.equityEnd) ? fpp.equityEnd : 0));
+        if(fpp && typeof fpp.reportLine === "string" && fpp.reportLine){ sumLines.push("  FINAL reportLine: " + fpp.reportLine); }
+        sumLines.push("  Passing combo: SL " + bestPass.sl + " / TP " + bestPass.tp + " / Trail " + String(bestPass.trail));
+        sumLines.push("FINAL STRATEGY (memory lang, HINDI pa naka-save sa Strategy.json): " + JSON.stringify(passStrategy));
+        sumLines.push("Para i-save: kopyahin yung FINAL STRATEGY sa taas, i-paste sa Strategy/Strategy.json, ikaw mag-decide.");
+      } else if(dataIncomplete){
+        sumLines.push("DATA INCOMPLETE — kulang yung data (walang per-coin BUILD NetR). Hindi ito NO FINAL PASS FOUND — hindi nag-search ng buo, hindi nag-screening.");
+        sumLines.push("SCREENING: ni-skip — DATA INCOMPLETE.");
+        sumLines.push("LAST TESTED GRID (hindi FINAL, HINDI i-save bilang FINAL Strategy): " + (lastTestedGrid ? ("SEARCH Round " + lastTestedRound + " | " + JSON.stringify(lastTestedGrid)) : "(wala)"));
+      } else {
+        sumLines.push("NO FINAL PASS FOUND — walang frozen candidate na PASS sa BUILD + VALIDATE + ROBUSTNESS + !ruin.");
+        sumLines.push("Hindi ibig sabihin wala nang posibleng strategy. Ibig sabihin lang, hindi nakahanap yung AUTO RUN sa loob ng search limit.");
+        sumLines.push("LAST TESTED GRID (hindi FINAL, HINDI i-save bilang FINAL Strategy): " + (lastTestedGrid ? ("SEARCH Round " + lastTestedRound + " | " + JSON.stringify(lastTestedGrid)) : "(wala)"));
+      }
+      lastAutoText = sumLines.join("\n"); // 1BOX FIX: buong AUTO RUN summary, naka-store lang sa memory (lastAutoText). HINDI ina-append sa HUNT box, HINDI sa Right box — kaya hindi na doble yung mahaba. COPY lang yung makakakuha nito (pag AUTO RUN lang yung ni-run).
+      // 1BOX FIX: HUNT box + Right box, HINDI ginagalaw ng AUTO RUN DONE. TOP 1 lang lagi (mula Round 1 HUNT, BASE grid — same compute sa manual HUNT). renderHuntResult(Round 1), nagsa-set ng HUNT box = TOP 1 block, Right box = TOP 1 SUMMARY, lastHuntText = full HUNT report. HINDI ni-overwrite ng AUTO RUN summary.
+      if(round1Result){ renderHuntResult(round1Result); }
+      // 1BOX-FIX2: 4-line AUTO RUN summary lang + 1 DONE line lang, sa LOG box lang (log()). Walang ibang log() sa loob ng runAuto maliban dun.
+      var shortStop = shortStopLabel(stopReason, autoStatus, dataIncomplete);
+      // Best BUILD = pinakamataas na BUILD End Fund sa frozen shortlist (C1 ng bawat round, nandun lahat sa shortlist). Best Stable = pinakamataas na BUILD passCount (tie-break: BUILD End Fund). Display lang, galing sa frozenCombos (existing compute).
+      var bestBuild = null, bestBuildEF = null, bestStable = null, bestStablePC = -1, bestStableEF = null;
+      for(var bbi = 0; bbi < shortlist.length; bbi++){
+        var bcc = frozenCombos[comboKey(shortlist[bbi].sl, shortlist[bbi].tp, shortlist[bbi].trail)];
+        if(!bcc) continue;
+        var befB = buildEndFundOf(bcc);
+        if(befB !== null && (bestBuildEF === null || befB > bestBuildEF)){ bestBuild = bcc; bestBuildEF = befB; }
+        var bpcB = passCountOf(bcc, "BUILD");
+        if(bpcB > bestStablePC || (bpcB === bestStablePC && befB !== null && (bestStableEF === null || befB > bestStableEF))){ bestStable = bcc; bestStablePC = bpcB; bestStableEF = befB; }
+      }
+      var autoSummary = [];
+      autoSummary.push("AUTO RUN: " + autoStatus + " | rounds " + rounds + "/5 | stop: " + shortStop);
+      if(bestBuild){ autoSummary.push("Best BUILD: SL " + bestBuild.sl + " / TP " + bestBuild.tp + " / Trail " + String(bestBuild.trail) + " | End Fund " + fmtNum(bestBuildEF)); }
+      else { autoSummary.push("Best BUILD: (wala)"); }
+      if(bestStable){ var bsb = buildMetrics(bestStable); autoSummary.push("Best Stable BUILD: SL " + bestStable.sl + " / TP " + bestStable.tp + " / Trail " + String(bestStable.trail) + " | BUILD " + bestStablePC + "/5 " + (bsb && bsb.buildPass ? "PASS" : "FAIL")); }
+      else { autoSummary.push("Best Stable BUILD: (wala)"); }
+      if(dataIncomplete){ autoSummary.push("SCREENING: ni-skip — DATA INCOMPLETE"); }
+      else { autoSummary.push("SCREENING: " + shortlist.length + " candidates, " + finalPassCount + " FINAL PASS"); }
+      for(var asi = 0; asi < autoSummary.length; asi++){ log("AUTO RUN SUMMARY — " + autoSummary[asi]); }
+      log("AUTO RUN DONE — status: " + autoStatus + " | search rounds: " + rounds + " / 5 | stop: " + (stopReason || "(wala)") + ". Test run ID: " + runId);
+      // 1BOX-FIX2: BEST FINAL PASS / DATA INCOMPLETE / NO FINAL PASS logs, tinanggal — nasa 4-line SUMMARY + 1 DONE line na yung status. Buong detalye, nasa lastAutoText lang.
+      // V8 BUG FIX 4: DONE label — nag-update na (dati, "TUMATAKBO" pa rin kahit DONE na).
+      setHunt(autoStatus === "FINAL PASS FOUND" ? "pass" : "idle", "AUTO RUN TAPOS — " + autoStatus + " | rounds " + rounds + "/5"); // 1BOX-FIX3: DONE format lang — stop, nasa 4-line SUMMARY + lastAutoText na.
+      // V8 BUG FIX 5: COPY buttons, i-enable pag may output (HUNT report o AUTO RUN summary). copyHuntReport, lastHuntText || huntBox.textContent — kaya kahit AUTO RUN lang, may mako-copy.
+      if(btnCopyHunt && ((lastHuntText && lastHuntText.trim()) || (lastAutoText && lastAutoText.trim()) || (huntBox && huntBox.textContent && huntBox.textContent.trim()))){ btnCopyHunt.disabled = false; }
+      if(btnCopyHuntTop && ((lastHuntText && lastHuntText.trim()) || (lastAutoText && lastAutoText.trim()) || (huntBox && huntBox.textContent && huntBox.textContent.trim()))){ btnCopyHuntTop.disabled = false; }
+      // DB SAVE — SUMMARY: 1 beses lang sa dulo, pagkatapos maging final yung status / stopReason / screeningCount / finalPassCount, sa pwesto ng lumang hook, bago mag-return true. Kahit nag-STOP si Stian, dadaan pa rin dito yung runAuto — may summary pa rin.
+      // Fire-and-forget — HINDI await. Guard + try/catch — pag hindi naka-load yung DbSave.js, skip lang, walang save, walang log, walang fail log.
+      // 7 fields lang, bagong object literal — WALANG round, grids, top1, top3.
+      if(typeof saveAutoRunSummary === "function"){
+        try{
+          saveAutoRunSummary({
+            runId: runId,
+            status: autoStatus,
+            stopReason: stopReason || "",
+            screeningCount: shortlist.length,
+            finalPassCount: finalPassCount,
+            determinismHash: lastDetHash || "",
+            savedAt: new Date().toISOString()
+          });
+        }catch(e){ /* hook mismo nag-fail — hindi pwedeng mag-crash yung AUTO RUN, hindi pwedeng mag-throw */ }
+      }
+      return true;
+    } finally { huntBusy = false; autoRunning = false; if(oneStatusLine && oneStatusLine.textContent.indexOf("TUMATAKBO") >= 0){ setHunt(autoStatus === "FINAL PASS FOUND" ? "pass" : "idle", "AUTO RUN TAPOS — " + (autoStatus === "RUNNING" ? "ERROR" : autoStatus) + " | rounds " + rounds + "/5"); } } // STATUS LINE FIX: runAuto, WALANG catch — pag may exception sa DONE section bago umabot sa TAPOS (line 1161), naiiwan sa "TUMATAKBO... Round X/5". Yung finally, laging tumatakbo (normal, early return, exception) — pag TUMATAKBO pa rin yung STATUS LINE, palitan agad ng TAPOS. Status text lang, hindi ginalaw yung HUNT compute. Pag TAPOS na (line 1161 / PRE FAIL), hindi na i-overwrite.
+  }
+
+// END FILE: Js/AutoRun.js
+// ============================================================
+// END FILE [1/10]: AutoRun.js
+// ============================================================
+
+// ============================================================
+// START FILE [2/10]: Config.js
+// ============================================================
+// BATCH 1 FILE 1 — Js/Config.js
+// Path LOCKED: C:\xampp\htdocs\djtech\newbuilder\Js\Config.js
+// Directory LOCKED Option B: Js / PHP / SQL / Strategy / Tools (case-sensitive)
+// Fees lang. Walang compute, walang strategy logic, walang entry, walang trail.
+
+(function (global) {
+  'use strict';
+
+  // ---- Fee A — LOCKED ----
+  // 0.05% fee + 0.05% slippage per side, 0.20% round trip.
+  // Cost = fee lang, slippage nagbabago ng fill.
+  // Lahat ay decimal fraction, hindi percent string.
+  // Halimbawa: 0.0005 = 0.05%.
+  var FEE_A = Object.freeze({
+    name: 'Fee A',
+    feePerSide: 0.0005,       // 0.05% fee per side
+    slippagePerSide: 0.0005,  // 0.05% slippage per side
+    // Round trip = (fee + slippage) * 2 sides = 0.002 = 0.20%
+    roundTrip: 0.002,
+    // Cost rate na ginagamit ng Core.js sa Net R:
+    // fee lang ang cost, slippage ay fill adjustment.
+    costPerSide: 0.0005,
+    costRoundTrip: 0.001
+  });
+
+  // ---- Config object — LOCKED shape ----
+  // Core.js ang gagamit nito. Hindi ito magbabago ng logic.
+  // Isang fee lang ang active: Fee A.
+  var CONFIG = Object.freeze({
+    FEE_A: FEE_A,
+    ACTIVE_FEE: 'A',
+    // Para sa Report to AI: hash / version ng Config.
+    // Hindi ito computation. Identifier lang para malaman kung nagbago ang file.
+    hash: 'CONFIG-FEE-A-v1',
+    version: 'v1'
+  });
+
+  // Expose sa dalawang pangalan para hindi magkamali ang loader:
+  // window.DJTECH_CONFIG (ginagamit ng Newbuilder.html / Live.html)
+  // window.DJTECH_CONFIG_FEE_A (shortcut kung kailangan ng Core.js)
+  global.DJTECH_CONFIG = CONFIG;
+  global.DJTECH_CONFIG_FEE_A = FEE_A;
+
+  // Kung Node / CommonJS environment, export din.
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = CONFIG;
+  }
+})(typeof window !== 'undefined' ? window : this);
+// ============================================================
+// END FILE [2/10]: Config.js
+// ============================================================
+
+// ============================================================
+// START FILE [3/10]: Control.js
+// ============================================================
+// START FILE: Js/Control.js
+// PATH: C:\xampp\htdocs\djtech\newbuilder\Js\Control.js
+// START / PAUSE / CONTINUE / STOP + PAPER MODE. FLAG-ONLY lang — mag-set lang ng flags.
+// Para sa v8 (5-round loop). Hindi ginalaw: HUNT compute, Pass rules, grid, cache,
+// Monthly Income (FULL/59.0), COPY logic, fetch PHP/candles.php?action=candles,
+// Js/Newbuilder.js (maliban sa 3-line hook + 2 supporting lines), Js/Hunt.js file,
+// header, TAB LOGS / HUNT LOG, 8 buttons sa baba, <style>, Css/Newbuilder.css.
+// WALANG WRAPPER NA DITO. Yung wrapper (block ng runHunt), TINANGGAL — yung hook sa
+// Newbuilder.js (while(rounds < 5), pagkatapos ng rounds++) na yung naghihintay.
+// Pag naiwan yung wrapper, papatayin niya yung run (null -> walang combos -> break)
+// bago pa makarating sa hook, kaya hindi magiging totoong resume.
+// PAANO GUMAGANA NGAYON (v8):
+//  START — bagong AUTO RUN (btnAutoRun.click()), pag walang tumatakbo.
+//  PAUSE — pause = true lang. Yung runAuto, naghihintay sa hook sa next round boundary.
+//    Hindi nag-exit, hindi nag-reset, hindi nag-next round. Yung run, buhay pa.
+//  CONTINUE — pause = false + sleep = false lang. HINDI nag-click ng AUTO ulit.
+//    Yung naghihintay na run mismo yung tumutuloy sa NEXT ROUND. Totoong resume:
+//    PAUSE sa Round 3/5 -> CONTINUE -> Round 4/5, hindi Round 1.
+//  STOP — stop = true lang (+ pause = false). Yung runAuto, mag-a-abort sa hook
+//    (break), status STOPPED BY USER (hindi ma-overwrite ng screening).
+//    Hindi magtutuloy kahit i-CONTINUE. Kailangan START ulit para bagong run.
+//  SLEEPMODE — sleep = true lang (si Sleep.js yung nagse-set). Yung runAuto, sa next
+//    round boundary, i-skip yung round na yun (pause 1 round), auto-clear, tuloy.
+//  HONEST LIMIT: yung hook, round boundary lang (pagkatapos ng rounds++). Pag nasa
+//    gitna na ng HUNT compute ng isang round (sync, sa loob ng Hunt.js), hindi siya
+//    ma-pause / ma-stop — tatapusin muna yung round na yun. Yung PAUSE / STOP,
+//    gagana sa next round boundary.
+//  PAPER MODE: default ON. Walang live order kahit kailan. Pag pinindot yung toggle,
+//  log lang yung safety line, PAPER pa rin.
+(function(){
+  var st = { stop: false, pause: false, sleep: false, sleepReason: "", streak: 0, paper: true, pausedAtRound: 0 };
+  window.DJTECH_CONTROL = { state: st, start: doStart, pause: doPause, continueRun: doContinue, stop: doStop, render: render, wakeSleep: wakeSleep };
+  function el(id){ return document.getElementById(id); }
+  function logToLog(msg){
+    var l = el("log"); if(!l) return;
+    l.textContent += "\n[" + new Date().toISOString() + "] " + msg;
+    l.scrollTop = l.scrollHeight;
+  }
+  function huntStatusText(){ var n = el("huntStatus"); return n ? n.textContent : ""; }
+  function autoActive(){ return huntStatusText().indexOf("AUTO RUN TUMATAKBO") >= 0; }
+  function statusRound(){
+    var m = /Round\s+(\d+)\s*\/\s*5/.exec(huntStatusText());
+    return m ? parseInt(m[1], 10) : 0;
+  }
+  function sleepReasonText(){
+    if(!st.sleep) return "";
+    return st.sleepReason === "idle" ? "IDLE — 5 min walang galaw" : "COOLDOWN — 2x NO FINAL PASS";
+  }
+  function render(){
+    var s = el("controlStatusText");
+    if(s){
+      if(st.stop) s.textContent = "STATUS: STOPPED BY USER";
+      else if(st.pause) s.textContent = "STATUS: PAUSED — Round " + st.pausedAtRound + "/5";
+      else if(st.sleep) s.textContent = "STATUS: SLEEPMODE — " + sleepReasonText();
+      else s.textContent = "STATUS: READY";
+    }
+    var p = el("paperModeText");
+    if(p) p.textContent = "PAPER MODE — walang live order";
+    var pb = el("btnPaperToggle");
+    if(pb) pb.textContent = "PAPER MODE: ON";
+    var c = el("cooldownText");
+    if(c) c.textContent = "COOLDOWN / SLEEPMODE: " + (st.sleep ? "ON — " + sleepReasonText() : "OFF") + " — NO FINAL PASS streak: " + st.streak + "/2";
+    var sl = el("sleepText");
+    if(sl) sl.textContent = "SLEEPMODE: " + (st.sleep ? "ON — " + sleepReasonText() + " — susunod na round, i-skip" : "OFF");
+    var bStart = el("btnStart"); if(bStart) bStart.disabled = false;
+    var bPause = el("btnPause"); if(bPause) bPause.disabled = st.stop || st.pause;
+    var bCont = el("btnContinue"); if(bCont) bCont.disabled = st.stop || (!st.pause && !st.sleep);
+    var bStop = el("btnStop"); if(bStop) bStop.disabled = st.stop;
+  }
+  function wakeSleep(){
+    if(window.DJTECH_SLEEP && typeof window.DJTECH_SLEEP.wake === "function"){ window.DJTECH_SLEEP.wake(); return; }
+    if(!st.sleep) return;
+    st.sleep = false; st.sleepReason = "";
+    logToLog("SLEEPMODE — gising, tuloy.");
+    render();
+  }
+  function clickAuto(){
+    var b = el("btnAutoRun");
+    if(b){ b.click(); return true; }
+    logToLog("START FAIL — btnAutoRun hindi nakita.");
+    return false;
+  }
+  function doStart(){
+    if(autoActive()){ logToLog("START — may tumatakbo pang AUTO RUN, hindi nag-START ulit."); return; }
+    st.stop = false; st.pause = false; st.pausedAtRound = 0;
+    wakeSleep();
+    logToLog("START — bagong AUTO RUN, same flow ng AUTO ngayon.");
+    render();
+    clickAuto();
+  }
+  function doPause(){
+    if(st.stop){ logToLog("PAUSE — naka-STOP na. Pindutin START para bagong run."); return; }
+    if(st.pause) return;
+    if(!autoActive()){ logToLog("PAUSE — walang tumatakbong AUTO RUN."); return; }
+    st.pause = true;
+    st.pausedAtRound = statusRound();
+    logToLog("PAUSED — hihinto sa next round. Naka-save: Round " + st.pausedAtRound + "/5. Pindutin CONTINUE para tumuloy.");
+    render();
+  }
+  function doContinue(){
+    if(st.stop){ logToLog("CONTINUE — STOPPED BY USER. Hindi magtutuloy kahit i-CONTINUE. Pindutin START para bagong run."); return; }
+    if(!st.pause && !st.sleep){ logToLog("CONTINUE — walang naka-PAUSE / SLEEPMODE. Pindutin START para bagong run."); return; }
+    st.pause = false; st.pausedAtRound = 0;
+    wakeSleep();
+    logToLog("CONTINUE — tuloy. Yung naghihintay na run mismo yung tumutuloy sa next round — hindi nag-restart sa Round 1.");
+    render();
+  }
+  function doStop(){
+    if(st.stop) return;
+    st.stop = true; st.pause = false; st.pausedAtRound = 0;
+    logToLog("STOPPED BY USER — hinto na talaga. Hindi magtutuloy kahit i-CONTINUE. Pindutin START para bagong run.");
+    render();
+  }
+  function doPaperToggle(){
+    logToLog("LIVE MODE — hindi pa enabled, PAPER pa rin. Walang live order, walang real money.");
+    render();
+  }
+  // Buttons sa TAB 3 CONTROL. Hindi ito yung 8 buttons sa baba.
+  var bStart = el("btnStart"); if(bStart) bStart.addEventListener("click", doStart);
+  var bPause = el("btnPause"); if(bPause) bPause.addEventListener("click", doPause);
+  var bCont = el("btnContinue"); if(bCont) bCont.addEventListener("click", doContinue);
+  var bStop = el("btnStop"); if(bStop) bStop.addEventListener("click", doStop);
+  var bPaper = el("btnPaperToggle"); if(bPaper) bPaper.addEventListener("click", doPaperToggle);
+  render();
+  logToLog("PAPER MODE — walang live order");
+})();
+// END FILE: Js/Control.js
+// ============================================================
+// END FILE [3/10]: Control.js
+// ============================================================
+
+// ============================================================
+// START FILE [4/10]: Core.js
+// ============================================================
+<!-- START FILE: Js/Core.js -->
+<!-- PATH: C:\xampp\htdocs\djtech\newbuilder\Js\Core.js -->
+<!-- FILENAME LOCK: Js/Core.js lang. Replace lang, huwag palitan. -->
+<!-- FINAL NOTE (basahin ng 2nd AI nang hindi na kailangan buksan ibang files): -->
+<!-- ANO GINAGAWA NG FILE NA TO: -->
+<!--   ISANG ENGINE LANG. Dito lang yung exit logic — simulate(). -->
+<!--   Yung Hunt (Js/Hunt.js), tatawag lang dito mamaya — hindi sya magkakaroon ng sariling simulate(). -->
+<!--   Yung golden test (Tools/golden-trail-test.js), tatawag lang din dito — hindi sya magkakaroon ng kopya. -->
+<!--   Dalawang engine dati (Core + Hunt may sariling simulate) — yun yung bug na inaayos ng file na to. -->
+<!-- PAANO GUMAGANA: -->
+<!--   simulate() — isang trade, mula entry bar hanggang exit. Bawat bar, isa lang yung stop na chine-check: -->
+<!--   Stop = MAS MAHIGPIT sa initial SL at trail. Trail = mula sa NAUNANG bars lang. BAWAL same-bar trail. -->
+<!--   Yung trail sa Bar2, epekto sa Bar3. Yung trail stop, hindi pwedeng mas maluwag sa SL — pag mas -->
+<!--   maluwag, SL pa rin yung stop. Hal: trail 88, SL 90 (long) -> stop 90 pa rin. -->
+<!--   Open lampas sa stop = fill sa open. Gap fill. Pag nag-open na lampas na sa stop, sa open mag-fill, -->
+<!--   hindi sa stop. Hal: stop 95, open 92 -> fill 92. Pag open 110, nasa taas pa ng stop 95 -> fill 95. -->
+<!--   Same-bar SL at TP sabay tinamaan: SL wins. -->
+<!--   1 open trade per coin — yung runOne() dito, isang trade lang yung sine-simulate. Yung Hunt, hindi -->
+<!--   pwedeng magbukas ng pangalawang trade sa coin na may open trade pa. -->
+<!--   checkGolden(): 7 cases, gamit lang simulate() — walang bagong engine. Balik { pass, errors, golden }. -->
+<!--   determinismHash(trades): sort by entryT + coin + sl + tp + trail, JSON lang yung 10 fields, FNV-1a hash -> hex. -->
+<!--   Walang random, walang Date.now, walang Math.random. Alias: getHash at hash, parehong function. -->
+<!--   Walang default sa combo / fee / ATR / session: ERROR. Pag may kulang sa JSON / Config, mag-error, -->
+<!--   hindi gagamit ng default. Walang 14, walang 0.0005, walang grid na hardcoded dito. -->
+<!-- ANO BINABASA NYA: -->
+<!--   Yung pinapasa lang ng tumatawag: bars, entry, direction, SL, TP, trail, fee, ATR, session, funding. -->
+<!--   Hindi nya binubuksan yung Strategy JSON o Config mismo — yung tumatawag yung magpapasa, at pag kulang, ERROR. -->
+<!-- ANO HINDI NYA BINAGO / GINAGALAW: -->
+<!--   Hunt.js, tumatawag na dito — walang sariling simulate() doon. Isang engine lang. -->
+<!--   Hindi nya binago Pre.js, Newbuilder.js, Strategy.json, Config.js, Debug.js, Logger.js. Core.js lang. -->
+<!--   Hindi sya nagko-compute ng breakout / PrevDay / Asia / signal. Entry logic, nasa Hunt pa rin. -->
+<!--   SYSTEM yung binubuo, hindi FINAL PASS. HUNT pa rin, hindi LOCK. -->
+(function(){
+  "use strict";
+
+  function isNum(v){ return typeof v === "number" && isFinite(v); }
+  function fail(msg){ throw new Error("[DJTECH_CORE] " + msg); }
+  function req(cond, msg){ if(!cond) fail(msg); }
+
+  // ATR WILDER — v2. Unang ATR = SMA ng unang P TR. Saka lang Wilder: atr = (prevAtr*(P-1) + tr)/P.
+  // Walang default period. Pag kulang, ERROR.
+  function atr(candles, period){
+    req(Array.isArray(candles) && candles.length > 0, "ATR: kulang ang candles — ERROR, walang default");
+    req(isNum(period) && period > 0, "ATR: kulang ang period — ERROR, walang default (bawal hardcode 14)");
+    req(candles.length >= 2, "ATR: kulang ang candles para sa ATR — ERROR");
+    var trs = [];
+    for(var i = 1; i < candles.length; i++){
+      var h = candles[i].h, l = candles[i].l, pc = candles[i - 1].c;
+      req(isNum(h) && isNum(l) && isNum(pc), "ATR: kulang ang h/l/c sa candle — ERROR");
+      trs.push(Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc)));
+    }
+    var P = Math.floor(period);
+    if(trs.length <= P){
+      var s0 = 0;
+      for(var j0 = 0; j0 < trs.length; j0++) s0 += trs[j0];
+      return s0 / trs.length;
+    }
+    var sum = 0;
+    for(var j = 0; j < P; j++) sum += trs[j];
+    var a = sum / P;
+    for(var k = P; k < trs.length; k++) a = (a * (P - 1) + trs[k]) / P;
+    return a;
+  }
+
+  // Funding R — formula lang, walang assume every 8h. Sundin funding_time.
+  // Bilangin: lahat ng funding_time na entry_time < t <= exit_time.
+  // Funding R = rate x mark_price / |entry - SL initial|. Positive rate: bawas sa long, dagdag sa short.
+  // Partial exit: sa natitirang size lang (remainingSize 0..1, default 1 — pinapasa ng tumatawag).
+  // Kung walang mark_price, close ng candle. Kulang ang data = ERROR, hindi zero.
+  function fundingR(opts, exitTime, exitBar){
+    if(!opts || opts.fundingEvents === undefined || opts.fundingEvents === null){
+      if(opts && opts.fundingRequired) fail("Funding: kulang ang funding data — ERROR, hindi zero");
+      return 0;
+    }
+    req(Array.isArray(opts.fundingEvents), "Funding: fundingEvents dapat array — ERROR");
+    var denom = Math.abs(opts.entryPrice - opts.slPrice);
+    req(isNum(denom) && denom > 0, "Funding: |entry - SL| = 0 o kulang — ERROR");
+    var total = 0;
+    for(var i = 0; i < opts.fundingEvents.length; i++){
+      var ev = opts.fundingEvents[i];
+      req(ev && isNum(ev.t) && isNum(ev.rate), "Funding: kulang ang funding_time / rate — ERROR, hindi zero");
+      if(ev.t > opts.entryTime && ev.t <= exitTime){
+        var mark = isNum(ev.mark) ? ev.mark : (exitBar && isNum(exitBar.c) ? exitBar.c : null);
+        req(isNum(mark), "Funding: walang mark_price at walang candle close — ERROR, hindi zero");
+        var fr = ev.rate * mark / denom;
+        total += (opts.direction === "long" ? -fr : fr) * (isNum(opts.remainingSize) ? opts.remainingSize : 1);
+      }
+    }
+    return total;
+  }
+
+  // simulate() — ISANG ENGINE. Gagamitin ng runOne at ng golden test.
+  // opts (LAHAT REQUIRED, walang default — kulang = ERROR):
+  //   bars: array ng {t,o,h,l,c} — bars[0] = entry bar. entryPrice = open ng bars[0] pag hindi pinasa.
+  //   entryPrice, direction ("long"/"short"), slPrice, tpPrice, trailDist (number o null = walang trail),
+  //   feeR, slippageR (R units, pwedeng 0 — pero KAILANGANG ipasa, hindi default 0),
+  //   slDist (R denominator = |entry - SL initial|; pag hindi pinasa, compute mula entry/slPrice),
+  //   entryTime (para sa funding; pag may fundingEvents, required).
+  // Optional: fundingEvents, fundingRequired, remainingSize.
+  // Return: { exited, exitBarIndex, exitPrice, exitTime, exitReason ("SL"/"TRAIL"/"TP"/"OPEN"/"CLOSE"),
+  //           grossR, feeR, slippageR, funding_R, netR, trailStopUsed }
+  function simulate(opts){
+    req(opts && typeof opts === "object", "simulate: kulang ang opts — ERROR");
+    req(Array.isArray(opts.bars) && opts.bars.length > 0, "simulate: kulang ang bars — ERROR");
+    var bars = opts.bars;
+    var entryPrice = isNum(opts.entryPrice) ? opts.entryPrice : (isNum(bars[0].o) ? bars[0].o : null);
+    req(isNum(entryPrice), "simulate: kulang ang entryPrice — ERROR");
+    req(opts.direction === "long" || opts.direction === "short", "simulate: kulang ang direction (long/short) — ERROR");
+    var dir = opts.direction;
+    req(isNum(opts.slPrice), "simulate: kulang ang slPrice — ERROR, walang default combo");
+    req(isNum(opts.tpPrice), "simulate: kulang ang tpPrice — ERROR, walang default combo");
+    req(opts.trailDist === null || isNum(opts.trailDist), "simulate: kulang ang trailDist (number o null) — ERROR");
+    req(isNum(opts.feeR), "simulate: kulang ang feeR — ERROR, walang default fee");
+    req(isNum(opts.slippageR), "simulate: kulang ang slippageR — ERROR, walang default slippage");
+    var slDist = isNum(opts.slDist) ? opts.slDist : Math.abs(entryPrice - opts.slPrice);
+    req(isNum(slDist) && slDist > 0, "simulate: |entry - SL| = 0 o kulang — ERROR");
+    for(var b = 0; b < bars.length; b++){
+      req(isNum(bars[b].o) && isNum(bars[b].h) && isNum(bars[b].l) && isNum(bars[b].c), "simulate: kulang ang o/h/l/c sa bar " + b + " — ERROR");
+    }
+    if(opts.fundingEvents !== undefined && opts.fundingEvents !== null) req(isNum(opts.entryTime), "simulate: may fundingEvents pero kulang ang entryTime — ERROR");
+
+    var best = null; // best high (long) / best low (short) MULA SA NAUNANG BARS LANG
+    for(var j = 0; j < bars.length; j++){
+      var bar = bars[j];
+      // Trail stop mula sa NAUNANG bars lang — best ay mula bars[0..j-1]. BAWAL same-bar trail.
+      var trailStop = null;
+      if(opts.trailDist !== null && best !== null){
+        trailStop = (dir === "long") ? (best - opts.trailDist) : (best + opts.trailDist);
+      }
+      // Stop = MAS MAHIGPIT sa initial SL at trail. Trail hindi pwedeng mas maluwag sa SL.
+      var stop = opts.slPrice;
+      var stopReason = "SL";
+      if(trailStop !== null){
+        if(dir === "long" && trailStop > stop){ stop = trailStop; stopReason = "TRAIL"; }
+        if(dir === "short" && trailStop < stop){ stop = trailStop; stopReason = "TRAIL"; }
+      }
+      // GAP FILL: open lampas sa stop = fill sa open, hindi sa stop.
+      if(dir === "long" && bar.o <= stop){
+        var exitT1 = isNum(bar.t) ? bar.t : null;
+        var fr1 = fundingR({ entryPrice: entryPrice, slPrice: opts.slPrice, direction: dir, fundingEvents: opts.fundingEvents, fundingRequired: opts.fundingRequired, remainingSize: opts.remainingSize, entryTime: opts.entryTime }, exitT1 !== null ? exitT1 : 0, bar);
+        var gross1 = (bar.o - entryPrice) / slDist;
+        return { exited: true, exitBarIndex: j, exitPrice: bar.o, exitTime: exitT1, exitReason: stopReason, grossR: gross1, feeR: opts.feeR, slippageR: opts.slippageR, funding_R: fr1, netR: gross1 - opts.feeR - opts.slippageR + fr1, trailStopUsed: stop };
+      }
+      if(dir === "short" && bar.o >= stop){
+        var exitT2 = isNum(bar.t) ? bar.t : null;
+        var fr2 = fundingR({ entryPrice: entryPrice, slPrice: opts.slPrice, direction: dir, fundingEvents: opts.fundingEvents, fundingRequired: opts.fundingRequired, remainingSize: opts.remainingSize, entryTime: opts.entryTime }, exitT2 !== null ? exitT2 : 0, bar);
+        var gross2 = (entryPrice - bar.o) / slDist;
+        return { exited: true, exitBarIndex: j, exitPrice: bar.o, exitTime: exitT2, exitReason: stopReason, grossR: gross2, feeR: opts.feeR, slippageR: opts.slippageR, funding_R: fr2, netR: gross2 - opts.feeR - opts.slippageR + fr2, trailStopUsed: stop };
+      }
+      // Hit sa loob ng bar — SL / trail UNA, TP pangalawa. Same-bar SL wins.
+      if(dir === "long"){
+        if(bar.l <= stop){
+          var exitT3 = isNum(bar.t) ? bar.t : null;
+          var fr3 = fundingR({ entryPrice: entryPrice, slPrice: opts.slPrice, direction: dir, fundingEvents: opts.fundingEvents, fundingRequired: opts.fundingRequired, remainingSize: opts.remainingSize, entryTime: opts.entryTime }, exitT3 !== null ? exitT3 : 0, bar);
+          var gross3 = (stop - entryPrice) / slDist;
+          return { exited: true, exitBarIndex: j, exitPrice: stop, exitTime: exitT3, exitReason: stopReason, grossR: gross3, feeR: opts.feeR, slippageR: opts.slippageR, funding_R: fr3, netR: gross3 - opts.feeR - opts.slippageR + fr3, trailStopUsed: stop };
+        }
+        if(bar.h >= opts.tpPrice){
+          var exitT4 = isNum(bar.t) ? bar.t : null;
+          var fr4 = fundingR({ entryPrice: entryPrice, slPrice: opts.slPrice, direction: dir, fundingEvents: opts.fundingEvents, fundingRequired: opts.fundingRequired, remainingSize: opts.remainingSize, entryTime: opts.entryTime }, exitT4 !== null ? exitT4 : 0, bar);
+          var gross4 = (opts.tpPrice - entryPrice) / slDist;
+          return { exited: true, exitBarIndex: j, exitPrice: opts.tpPrice, exitTime: exitT4, exitReason: "TP", grossR: gross4, feeR: opts.feeR, slippageR: opts.slippageR, funding_R: fr4, netR: gross4 - opts.feeR - opts.slippageR + fr4, trailStopUsed: stop };
+        }
+        if(best === null || bar.h > best) best = bar.h;
+      } else {
+        if(bar.h >= stop){
+          var exitT5 = isNum(bar.t) ? bar.t : null;
+          var fr5 = fundingR({ entryPrice: entryPrice, slPrice: opts.slPrice, direction: dir, fundingEvents: opts.fundingEvents, fundingRequired: opts.fundingRequired, remainingSize: opts.remainingSize, entryTime: opts.entryTime }, exitT5 !== null ? exitT5 : 0, bar);
+          var gross5 = (entryPrice - stop) / slDist;
+          return { exited: true, exitBarIndex: j, exitPrice: stop, exitTime: exitT5, exitReason: stopReason, grossR: gross5, feeR: opts.feeR, slippageR: opts.slippageR, funding_R: fr5, netR: gross5 - opts.feeR - opts.slippageR + fr5, trailStopUsed: stop };
+        }
+        if(bar.l <= opts.tpPrice){
+          var exitT6 = isNum(bar.t) ? bar.t : null;
+          var fr6 = fundingR({ entryPrice: entryPrice, slPrice: opts.slPrice, direction: dir, fundingEvents: opts.fundingEvents, fundingRequired: opts.fundingRequired, remainingSize: opts.remainingSize, entryTime: opts.entryTime }, exitT6 !== null ? exitT6 : 0, bar);
+          var gross6 = (entryPrice - opts.tpPrice) / slDist;
+          return { exited: true, exitBarIndex: j, exitPrice: opts.tpPrice, exitTime: exitT6, exitReason: "TP", grossR: gross6, feeR: opts.feeR, slippageR: opts.slippageR, funding_R: fr6, netR: gross6 - opts.feeR - opts.slippageR + fr6, trailStopUsed: stop };
+        }
+        if(best === null || bar.l < best) best = bar.l;
+      }
+    }
+    // Walang exit — bukas pa. Hindi nag-i-invent ng exit.
+    var last = bars[bars.length - 1];
+    return { exited: false, exitBarIndex: -1, exitPrice: null, exitTime: null, exitReason: "OPEN", grossR: null, feeR: opts.feeR, slippageR: opts.slippageR, funding_R: 0, netR: null, trailStopUsed: null };
+  }
+
+  // runOne() — isang trade lang, 1 open trade per coin.
+  // opts (LAHAT REQUIRED, walang default — kulang = ERROR):
+  //   coin, bars (mula entry bar), direction, combo {sl, tp, trail} — sl/tp/trail dito ay R units
+  //   (hal. sl=2, tp=3, trail=2), atr (number, galing sa JSON/Config — hindi hardcoded),
+  //   fee {feeR, slippageR} (R units, galing sa Config — hindi hardcoded),
+  //   session {startMin, endMin} (galing sa JSON/Config — hindi hardcoded),
+  //   entryTime, fundingEvents (optional), fundingRequired (optional).
+  // Yung SL/TP/trail price, compute mula entry + combo x R, kung saan R = sl x ATR.
+  // Return: simulate() result + { coin, entryPrice, slPrice, tpPrice, trailDist, open: !exited }.
+  function runOne(opts){
+    req(opts && typeof opts === "object", "runOne: kulang ang opts — ERROR");
+    req(isNum(opts.atr) && opts.atr > 0, "runOne: kulang ang ATR — ERROR, walang default (bawal hardcode 14 / ATR)");
+    req(opts.combo && typeof opts.combo === "object", "runOne: kulang ang combo — ERROR, walang default combo");
+    req(isNum(opts.combo.sl) && isNum(opts.combo.tp), "runOne: kulang ang combo.sl / combo.tp — ERROR");
+    req(opts.combo.trail === null || isNum(opts.combo.trail), "runOne: kulang ang combo.trail (number o null) — ERROR");
+    req(opts.fee && typeof opts.fee === "object", "runOne: kulang ang fee — ERROR, walang default fee");
+    req(isNum(opts.fee.feeR) && isNum(opts.fee.slippageR), "runOne: kulang ang fee.feeR / fee.slippageR — ERROR, walang default");
+    req(opts.session && typeof opts.session === "object", "runOne: kulang ang session — ERROR, walang default session");
+    req(isNum(opts.session.startMin) && isNum(opts.session.endMin), "runOne: kulang ang session.startMin / session.endMin — ERROR");
+    req(typeof opts.coin === "string" && opts.coin.length > 0, "runOne: kulang ang coin — ERROR");
+    req(Array.isArray(opts.bars) && opts.bars.length > 0, "runOne: kulang ang bars — ERROR");
+    var entryPrice = isNum(opts.entryPrice) ? opts.entryPrice : opts.bars[0].o;
+    req(isNum(entryPrice), "runOne: kulang ang entryPrice — ERROR");
+    var R = opts.combo.sl * opts.atr; // R = SL distance
+    req(isNum(R) && R > 0, "runOne: R = sl x ATR = 0 o kulang — ERROR");
+    var dir = opts.direction;
+    req(dir === "long" || dir === "short", "runOne: kulang ang direction — ERROR");
+    var slPrice = (dir === "long") ? (entryPrice - R) : (entryPrice + R);
+    var tpPrice = (dir === "long") ? (entryPrice + opts.combo.tp * R) : (entryPrice - opts.combo.tp * R);
+    var trailDist = (opts.combo.trail === null) ? null : (opts.combo.trail * R);
+    var res = simulate({
+      bars: opts.bars, entryPrice: entryPrice, direction: dir,
+      slPrice: slPrice, tpPrice: tpPrice, trailDist: trailDist,
+      feeR: opts.fee.feeR, slippageR: opts.fee.slippageR, slDist: R,
+      entryTime: opts.entryTime, fundingEvents: opts.fundingEvents,
+      fundingRequired: opts.fundingRequired, remainingSize: opts.remainingSize
+    });
+    res.coin = opts.coin;
+    res.entryPrice = entryPrice;
+    res.slPrice = slPrice;
+    res.tpPrice = tpPrice;
+    res.trailDist = trailDist;
+    res.open = !res.exited;
+    res.sl = opts.combo.sl; res.tp = opts.combo.tp; res.trail = opts.combo.trail;
+    return res;
+  }
+
+  // determinismHash(trades) — DAGDAG LANG, walang ibang binago.
+  // Kunin yung trades array, i-sort by entryT + coin + sl + tp + trail, i-JSON.stringify lang
+  // yung entryT, entryPrice, exitPrice, exitTime, exitReason, netR, coin, sl, tp, trail per trade,
+  // tapos FNV-1a string hash, balik bilang hex string. Walang random, walang Date.now, walang Math.random.
+  // Yung sort, hindi nagbabago ng original array (slice muna). Pag kulang yung trades, ERROR.
+  // Pag undefined / null yung pinasa (gaya ng tawag ni Newbuilder), gawing [] — hash ng [] yung balik, hindi throw.
+  function determinismHash(trades){
+    if(trades === undefined || trades === null) trades = [];
+    req(Array.isArray(trades), "determinismHash: trades dapat array — ERROR");
+    var arr = trades.slice();
+    function cmpVal(a, b){
+      if(a === b) return 0;
+      if(a === undefined || a === null) return -1;
+      if(b === undefined || b === null) return 1;
+      if(typeof a === "number" && typeof b === "number") return a - b;
+      var sa = String(a), sb = String(b);
+      return sa < sb ? -1 : (sa > sb ? 1 : 0);
+    }
+    arr.sort(function(a, b){
+      var d = cmpVal(a.entryT !== undefined ? a.entryT : a.entryTime, b.entryT !== undefined ? b.entryT : b.entryTime);
+      if(d) return d;
+      d = cmpVal(a.coin, b.coin);
+      if(d) return d;
+      d = cmpVal(a.sl, b.sl);
+      if(d) return d;
+      d = cmpVal(a.tp, b.tp);
+      if(d) return d;
+      return cmpVal(a.trail, b.trail);
+    });
+    var slim = [];
+    for(var i = 0; i < arr.length; i++){
+      var t = arr[i] || {};
+      slim.push({
+        entryT: t.entryT, entryPrice: t.entryPrice, exitPrice: t.exitPrice,
+        exitTime: t.exitTime, exitReason: t.exitReason, netR: t.netR,
+        coin: t.coin, sl: t.sl, tp: t.tp, trail: t.trail
+      });
+    }
+    var str = JSON.stringify(slim);
+    var h = 0x811c9dc5; // FNV-1a 32-bit offset basis
+    for(var j = 0; j < str.length; j++){
+      h ^= str.charCodeAt(j);
+      h = Math.imul(h, 0x01000193) >>> 0; // FNV prime, deterministic — walang random
+    }
+    var hex = h.toString(16);
+    while(hex.length < 8) hex = "0" + hex;
+    return hex;
+  }
+
+  // checkGolden() — DAGDAG LANG, walang ibang binago. Walang pinapasa, balik { pass, errors, golden }.
+  // Gamit lang simulate() mismo — walang bagong engine. 7 cases, lahat long, entry 100, feeR/slippageR 0.
+  // Case 1: Trail mas mahigpit sa SL — dapat TRAIL yung exitReason.
+  // Case 2: Trail mas maluwag sa SL — dapat SL pa rin yung stop, hindi trail (exitPrice = SL, hindi trail stop).
+  // Case 3: Gap — open lampas sa stop, fill sa open.
+  // Case 4: Same-bar SL at TP sabay tinamaan — SL wins.
+  // Case 5: TP tinamaan — TP exit.
+  // Case 6: Walang exit — OPEN, exited: false, netR: null.
+  // Case 7: Same-bar trail — trail sa Bar2, epekto sa Bar3 lang, hindi sa Bar2 mismo.
+  function checkGolden(){
+    var errors = [];
+    var golden = [];
+    function bar(o, h, l, c, t){ return { t: t || 0, o: o, h: h, l: l, c: c }; }
+    function runCase(name, opts, want){
+      var res = null, err = null;
+      try{ res = simulate(opts); }catch(e){ err = e && e.message ? e.message : String(e); }
+      var ok = !err;
+      var detail = "";
+      if(err){ ok = false; detail = "throw: " + err; }
+      else{
+        for(var k in want){
+          if(res[k] !== want[k]){ ok = false; detail = k + " = " + res[k] + ", dapat " + want[k]; break; }
+        }
+      }
+      golden.push({ case: name, pass: ok, exitReason: res ? res.exitReason : null, exitPrice: res ? res.exitPrice : null, exitBarIndex: res ? res.exitBarIndex : null, exited: res ? res.exited : null, netR: res ? res.netR : null, detail: detail });
+      if(!ok) errors.push(name + (detail ? " (" + detail + ")" : ""));
+    }
+    // Case 1: Bar1, trailStop = best(101) - 2 = 99 > SL 90 -> stop 99 TRAIL, low 99 tumama -> TRAIL sa 99.
+    runCase("Case 1: Trail mas mahigpit sa SL -> TRAIL", {
+      bars: [bar(100, 101, 99, 100), bar(100, 110, 99, 110)],
+      entryPrice: 100, direction: "long", slPrice: 90, tpPrice: 130, trailDist: 2,
+      feeR: 0, slippageR: 0, slDist: 10
+    }, { exitReason: "TRAIL", exitPrice: 99 });
+    // Case 2: Bar1, trailStop = best(101) - 20 = 81 < SL 90 -> stop SL pa rin, low 89 tumama -> SL sa 90, hindi 81.
+    runCase("Case 2: Trail mas maluwag sa SL -> SL pa rin", {
+      bars: [bar(100, 101, 99, 100), bar(100, 102, 89, 100)],
+      entryPrice: 100, direction: "long", slPrice: 90, tpPrice: 130, trailDist: 20,
+      feeR: 0, slippageR: 0, slDist: 10
+    }, { exitReason: "SL", exitPrice: 90 });
+    // Case 3: Bar1, open 92 lampas sa stop 95 -> fill sa open 92.
+    runCase("Case 3: Gap - open lampas sa stop, fill sa open", {
+      bars: [bar(100, 101, 99, 100), bar(92, 93, 91, 92)],
+      entryPrice: 100, direction: "long", slPrice: 95, tpPrice: 130, trailDist: null,
+      feeR: 0, slippageR: 0, slDist: 5
+    }, { exitReason: "SL", exitPrice: 92 });
+    // Case 4: Bar1, low 94 <= SL 95 at high 106 >= TP 105 sabay -> SL wins sa 95.
+    runCase("Case 4: Same-bar SL at TP sabay - SL wins", {
+      bars: [bar(100, 101, 99, 100), bar(100, 106, 94, 100)],
+      entryPrice: 100, direction: "long", slPrice: 95, tpPrice: 105, trailDist: null,
+      feeR: 0, slippageR: 0, slDist: 5
+    }, { exitReason: "SL", exitPrice: 95 });
+    // Case 5: Bar1, high 106 >= TP 105, low 99 > SL 90 -> TP sa 105.
+    runCase("Case 5: TP tinamaan - TP exit", {
+      bars: [bar(100, 101, 99, 100), bar(100, 106, 99, 105)],
+      entryPrice: 100, direction: "long", slPrice: 90, tpPrice: 105, trailDist: null,
+      feeR: 0, slippageR: 0, slDist: 10
+    }, { exitReason: "TP", exitPrice: 105 });
+    // Case 6: Walang bar na tumama sa SL 90 o TP 130 -> OPEN, exited false, netR null.
+    runCase("Case 6: Walang exit - OPEN", {
+      bars: [bar(100, 101, 99, 100), bar(100, 102, 99, 101), bar(101, 103, 100, 102)],
+      entryPrice: 100, direction: "long", slPrice: 90, tpPrice: 130, trailDist: null,
+      feeR: 0, slippageR: 0, slDist: 10
+    }, { exited: false, exitReason: "OPEN", netR: null });
+    // Case 7: Bar index 2 (yung 130 bar), best = 101 lang (mula Bar index 1) -> trailStop 96, low 98 > 96 -> WALANG exit.
+    //         Bar index 3, best = 130 na (mula Bar index 2) -> trailStop 125, open 120 <= 125 -> gap fill sa open 120, TRAIL.
+    //         Kung same-bar trail yung gamit, mag-e-exit na sa Bar index 2 sa 125 — kaya exitBarIndex 3 + exitPrice 120 yung patunay.
+    runCase("Case 7: Same-bar trail - trail sa Bar2, epekto sa Bar3 lang", {
+      bars: [bar(100, 100, 100, 100), bar(100, 101, 100, 101), bar(101, 130, 98, 120), bar(120, 120, 114, 114)],
+      entryPrice: 100, direction: "long", slPrice: 80, tpPrice: 200, trailDist: 5,
+      feeR: 0, slippageR: 0, slDist: 20
+    }, { exitReason: "TRAIL", exitPrice: 120, exitBarIndex: 3 });
+    return { pass: errors.length === 0, errors: errors, golden: golden };
+  }
+
+  if(typeof window !== "undefined"){
+    window.DJTECH_CORE = { simulate: simulate, runOne: runOne, atr: atr, fundingR: fundingR, determinismHash: determinismHash, getHash: determinismHash, hash: determinismHash, checkGolden: checkGolden };
+  }
+  if(typeof module !== "undefined" && module.exports){
+    module.exports = { simulate: simulate, runOne: runOne, atr: atr, fundingR: fundingR, determinismHash: determinismHash, getHash: determinismHash, hash: determinismHash, checkGolden: checkGolden };
+  }
+})();
+<!-- END FILE: Js/Core.js -->
+// ============================================================
+// END FILE [4/10]: Core.js
+// ============================================================
+
+// ============================================================
+// START FILE [5/10]: Db.js
+// ============================================================
+// START FILE: Js/Db.js
+// PATH: C:\xampp\htdocs\djtech\newbuilder\Js\Db.js
+// DB / CACHE STATUS lang. Basa lang sa #log / #huntBox / #detBox. Maliit lang, isang trabaho.
+// Walang bagong fetch, walang bagong compute, hindi ginalaw yung fetch URL, hindi ginalaw
+// yung HUNT compute / cache / Pass rules / grid / Monthly Income / COPY.
+// TANDAAN: yung candleCache / huntResultCache / lastDetHash, nasa loob ng IIFE ni
+// Newbuilder.js — hindi sila global, hindi sila mababasa mula dito. Kaya yung ipinapakita
+// dito, galing sa mga log lines + box text na sinusulat na mismo ng Newbuilder.js
+// (CACHE HIT/MISS — candles, FETCH OK, CACHE HIT/MISS — HUNT result, Candles M30:,
+// Determinism hash:, DETERMINISM PASS — hash=). Walang iniimbentong numero.
+// BAKIT BINAGO (DB TAB FAIL): yung parsing mismo, tumatama sa totoong v8 log text
+// (na-test: CACHE MISS -> candles + last fetch + MISS + hash; CACHE HIT -> HIT;
+// HUNT -> M30 + HUNT cache). Yung bug, yung observer lang yung trigger — pag hindi
+// naka-attach / hindi nag-fire yung MutationObserver (o hindi pa ready yung elements
+// nung nag-load si Db.js), hindi kailanman mag-u-update yung DB tab. Kaya ngayon,
+// 3 trigger: MutationObserver + poll kada 2s + render pag binuksan yung DB tab.
+// Pag hindi pa nag-PRE, (wala pa) lang — tama yun. Pag nag-HUNT na, saka lang
+// mag-update yung M30 at Cache — HUNT result (gagaling lang sila sa HUNT lines).
+// KEEP-LAST (DB M30 + HASH FIX): pag HUNT cache HIT, ni-o-overwrite yung huntBox /
+// detBox ng bagong render na minsan walang valid M30 / hash ("(wala)" o walang
+// "Candles M30:" line) — kaya (wala pa) / blanko yung DB tab kahit may HUNT na.
+// Kaya i-keep yung huling M30 at huling hash na nabasa nung huling HUNT na MISS.
+// Pag wala pang MISS, saka lang (wala pa). Hindi iniimbento: yung huling nabasa lang
+// yung pinapakita, hindi hardcode na 43080 / 741638a5.
+(function(){
+  var lastM30 = null; // Huling valid M30 galing sa huling HUNT na MISS (hal. "43080 M30 candles").
+  var lastHash = null; // Huling valid hash galing sa huling HUNT na MISS (hal. "741638a5").
+  function el(id){ return document.getElementById(id); }
+  function set(id, v){ var n = el(id); if(n) n.textContent = v; }
+  function text(id){ var n = el(id); return n ? n.textContent : ""; }
+  function lastMatch(re, src){
+    var g = new RegExp(re.source, "g");
+    var m = null, cur = null;
+    while((cur = g.exec(src)) !== null){ m = cur; }
+    return m;
+  }
+  function lineOf(src, idx){
+    var start = src.lastIndexOf("\n", idx) + 1;
+    var end = src.indexOf("\n", idx);
+    if(end < 0) end = src.length;
+    return src.slice(start, end);
+  }
+  function tsOf(line){
+    var m = /\[([^\]]+)\]/.exec(line);
+    return m ? m[1] : "";
+  }
+  function render(){
+    var log = text("log");
+    // Candles + cache (candles) + last fetch — galing sa pinakahuling candle cache line sa #log.
+    // Totooong v8 log text (Js/Newbuilder.js, runPre):
+    //   "CACHE HIT — candles: N candles. Hindi na nag-fetch..."
+    //   "CACHE MISS — candles: nag-fetch, N candles. Ni-cache..."
+    //   "FETCH OK — total merged candles (5 coins): N"
+    var candles = "(wala pa — mag-PRE CHECK muna)";
+    var cacheCandles = "(wala pa)";
+    var lastFetch = "(wala pa)";
+    var cm = lastMatch(/(CACHE HIT — candles: |CACHE MISS — candles: nag-fetch, |FETCH OK — total merged candles \(5 coins\): )([\d,]+)/, log);
+    if(cm){
+      candles = cm[2] + " candles";
+      if(cm[1].indexOf("CACHE HIT") === 0){
+        cacheCandles = "HIT — " + cm[2] + " candles (hindi nag-fetch)";
+      } else {
+        cacheCandles = "MISS — nag-fetch, " + cm[2] + " candles";
+      }
+    }
+    // Last fetch = timestamp nung huling totoong fetch (CACHE MISS line). Pag CACHE HIT lang,
+    // walang bagong fetch — mananatili yung huling MISS timestamp (tama: yun yung huling fetch).
+    var mm = lastMatch(/CACHE MISS — candles: nag-fetch, [\d,]+/, log);
+    if(mm) lastFetch = tsOf(lineOf(log, mm.index)) || "(walang timestamp)";
+    // Cache (HUNT result) — pinakahuling HUNT cache line sa #log. Pag wala pa nag-HUNT, (wala pa).
+    // Totoong v8 log text: "CACHE HIT — HUNT result (grid ...)" / "CACHE MISS — HUNT result (grid ...)".
+    var hm = lastMatch(/CACHE (HIT|MISS) — HUNT result/, log);
+    var cacheHunt = hm
+      ? (hm[1] === "HIT" ? "HIT — ni-reuse yung HUNT result, hindi nag-compute" : "MISS — nag-compute, ni-cache")
+      : "(wala pa)";
+    // M30 — kung saan man may "Candles M30: N": #huntBox muna, #log pangalawa,
+    // buong page (body) pangatlo — dun minsan naka-render yung COPY report text.
+    // BAKIT: pag HUNT FAIL / may TOP 1, yung #huntBox, TOP 1 block lang (walang
+    // "Candles M30:" line) o FAIL text. Yung buong report na may M30, nasa COPY
+    // text / #log. KEEP-LAST pa rin: pag valid yung bagong M30, i-store. Pag hindi
+    // valid, i-keep yung huli. Pag wala pang HUNT na MISS, saka lang (wala pa).
+    // M30 = bilang lang, kaya numeric lang yung valid — "(wala)" / hindi numero,
+    // hindi i-store (kaya hindi ma-capture ng label lang). Hindi iniimbento:
+    // kung ano yung nabasa sa huntBox / log / page, yun yung ipapakita.
+    var hb = text("huntBox");
+    var m30raw = "";
+    // EXPOSE (1-line sa Newbuilder.js): window.DJTECH_DB_M30 = N, galing mismo sa
+    // HUNT result. Pinaka-una: kahit TOP 1 / FAIL yung huntBox, nandito yung M30.
+    // Pag wala pa (undefined / hindi numero), fall through sa huntBox / log / page / keep-last.
+    try{ var wM30 = (typeof window !== "undefined") ? window.DJTECH_DB_M30 : null; if(wM30 !== null && wM30 !== undefined && /^[\d,]+$/.test(String(wM30).trim())) m30raw = String(wM30).trim(); }catch(e){}
+    if(!/^[\d,]+$/.test(m30raw)){
+      var m30m = /Candles M30:\s*([^\n,]+)/.exec(hb);
+      if(m30m) m30raw = m30m[1].trim();
+    }
+    if(!/^[\d,]+$/.test(m30raw)){
+      var lm30 = lastMatch(/Candles M30:\s*([^\n,]+)/, log);
+      if(lm30) m30raw = lm30[1].trim();
+    }
+    if(!/^[\d,]+$/.test(m30raw)){
+      var bodyText = "";
+      try{ bodyText = (document.body && document.body.textContent) || ""; }catch(e){ bodyText = ""; }
+      var bm30 = lastMatch(/Candles M30:\s*([^\n,]+)/, bodyText);
+      if(bm30) m30raw = bm30[1].trim();
+    }
+    if(/^[\d,]+$/.test(m30raw)) lastM30 = m30raw + " M30 candles";
+    var m30 = lastM30 || "(wala pa — mag-HUNT muna)";
+    // Determinism hash — #detBox muna, #huntBox pangalawa, #log pangatlo.
+    // #detBox (updateDeterminismHash): "Determinism hash: 741638a5\nSource: ...".
+    // #log fallback: "DETERMINISM PASS — hash=741638a5 ..." at "HUNT DONE — ... determinism=741638a5".
+    // Kung FAIL yung hash (walang Core / walang hash), (wala pa) — hindi FAIL text yung ipapakita.
+    var hash = "(wala pa)";
+    var dm = /Determinism hash:\s*([^\n]+)/.exec(text("detBox"));
+    if(dm && dm[1].indexOf("FAIL") < 0){
+      hash = dm[1].trim();
+    } else {
+      var hb2 = /Determinism hash:\s*([^\n]+)/.exec(hb);
+      if(hb2 && hb2[1].indexOf("FAIL") < 0){
+        hash = hb2[1].trim();
+      } else {
+        var hm2 = /DETERMINISM PASS — hash=([A-Za-z0-9]+)/.exec(log);
+        if(hm2) hash = hm2[1];
+        else {
+          var lm = /determinism=([^\s\n]+)/.exec(log);
+          if(lm && lm[1].indexOf("FAIL") < 0) hash = lm[1];
+        }
+      }
+    }
+    // KEEP-LAST: pag HUNT cache HIT at walang valid hash sa bagong render,
+    // i-keep yung huling hash galing sa huling HUNT na MISS. Pag wala pang MISS, (wala pa).
+    // FAIL / "(wala)" / blanko, hindi i-store — hindi nila buburahin yung huling valid hash.
+    if(hash !== "(wala pa)" && hash !== "(wala)" && hash.indexOf("FAIL") < 0) lastHash = hash;
+    hash = lastHash || "(wala pa)";
+    set("dbCandles", candles);
+    set("dbM30", m30);
+    set("dbLastFetch", lastFetch);
+    set("dbCacheCandles", cacheCandles);
+    set("dbCacheHunt", cacheHunt);
+    set("dbHash", hash);
+  }
+  // SELF-HEALING attach: pag wala pa yung elements nung nag-load si Db.js, mag-retry
+  // (hindi tulad ng dati na isang beses lang nag-try, pag wala, hindi na nag-observe).
+  var watching = false;
+  function startWatch(){
+    if(watching) return;
+    var logEl = el("log"), hbEl = el("huntBox"), detEl = el("detBox");
+    if(!logEl || !hbEl || !detEl) return;
+    var mo = new MutationObserver(function(){ render(); });
+    [logEl, hbEl, detEl].forEach(function(n){
+      mo.observe(n, { childList: true, characterData: true, subtree: true });
+    });
+    watching = true;
+  }
+  render();
+  startWatch();
+  // Fallback poll: kahit hindi nag-fire yung MutationObserver, mag-update pa rin yung
+  // DB tab (max 2s delay). At sinubukan ulit i-attach yung observer pag wala pa.
+  setInterval(function(){ startWatch(); render(); }, 2000);
+  // Render pag binuksan yung DB tab — sigurado, fresh yung makikita pag nag-click ka ng DB.
+  var tabRadio = el("tabDb");
+  if(tabRadio) tabRadio.addEventListener("change", function(){ render(); });
+  var tabLabel = (typeof document.querySelector === "function") ? document.querySelector('label[for="tabDb"]') : null;
+  if(tabLabel) tabLabel.addEventListener("click", function(){ setTimeout(render, 50); });
+})();
+// END FILE: Js/Db.js
+// ============================================================
+// END FILE [5/10]: Db.js
+// ============================================================
+
+// ============================================================
+// START FILE [6/10]: DbSave.js
+// ============================================================
+// START FILE: Js/DbSave.js
+// PATH: C:\xampp\htdocs\djtech\newbuilder\Js\DbSave.js
+// BAGONG FILE — STANDALONE. 2 klase ng record, magkahiwalay: per-round record at summary record. Mag-save ng per-round record at summary record, 2 klase, magkahiwalay.
+// WALANG HOOK DITO — walang tawag sa AutoRun. 2 function lang na naghihintay tawagin: saveAutoRunRound (per-round) at saveAutoRunSummary (summary). Yung hook sa AutoRun.js, HIWALAY na file task yun, pagkatapos ma-QA to.
+// WALANG binabago dito: grid, Pass rules, Strategy14-MIX12 LOCKED, HUNT logic, TOP 1 sort, Monthly Income, COPY, fetch (sa Newbuilder.js / Hunt.js), buttons, header, tabs, HUNT box, Right box, 1 STATUS LINE.
+// WALANG global na ni-overwrite (maliban sa 2 function + helpers na bago dito sa file na to). Walang binabago sa lastHuntText, lastAutoText, huntBox, rightReportBox, lastHuntResult.
+// Pag fail: return false lang + 1 line na DB SAVE FAIL log. HINDI mag-crash, HINDI hihinto yung AUTO RUN, HINDI magpapakita ng popup/alert. Walang retry, walang queue.
+"use strict";
+  // oneFailLog(msg) — 1 line lang na fail log, kahit anong mangyari. Shared ng postToDb + 2 public functions — hindi inuulit sa bawat function. log() galing sa wiring (Newbuilder.js) — pag wala, console.log. Hindi nag-throw.
+  function oneFailLog(msg){
+    try{
+      if(typeof log === "function"){ log(msg); }
+      else if(typeof console !== "undefined" && typeof console.log === "function"){ console.log(msg); }
+    }catch(e){ /* log mismo nag-fail — hindi pwedeng mag-crash yung save, hindi pwedeng mag-throw */ }
+  }
+  // postToDb(payload, failLabel) — 1 SHARED PRIVATE HELPER lang. Sya lang yung mag-POST sa PHP + mag-fail-log. Yung 2 public functions, tatawag lang dito. Hindi dinoble yung fetch / error handling.
+  // Endpoint: PHP/dbsave.php?action=save_round — JSON body lang. Walang ibang endpoint. Yung kind ("round" vs "summary") sa body, yun yung babasahin ng PHP para malaman kung per-round record o summary record.
+  // Pag success (response.ok): return true lang, walang log — para hindi dumumi yung LOG box (4-line SUMMARY + 1 DONE lang).
+  // Pag fail: return false lang + 1 line na failLabel + detalye. Walang throw, walang alert, walang popup, walang retry, walang queue.
+  async function postToDb(payload, failLabel){
+    try{
+      if(typeof fetch !== "function"){
+        oneFailLog(failLabel + " — fetch, wala.");
+        return false;
+      }
+      var body = JSON.stringify(payload); // Pag hindi ma-stringify (circular), mahuhuli ng catch sa baba — return false, 1 log lang.
+      var res = await fetch("PHP/dbsave.php?action=save_round", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: body
+      });
+      if(!res || res.ok !== true){
+        oneFailLog(failLabel + ", hindi OK (status: " + String(res && res.status !== undefined ? res.status : "(wala)") + ").");
+        return false;
+      }
+      return true;
+    }catch(e){
+      // Kahit anong error — fetch nag-reject, network down, walang PHP, JSON.stringify nag-fail — dito lang bumabagsak, 1 log lang, return false.
+      oneFailLog(failLabel + " — fetch error (error: " + String((e && e.message) ? e.message : e) + ").");
+      return false;
+    }
+  }
+  // saveAutoRunRound(roundData) — per-round record LANG. Tumatanggap ng 1 object, nag-POST sa PHP, nagbabalik ng true / false (Promise).
+  // roundData, LAHAT galing sa caller — hindi nagco-compute dito:
+  //   { runId, round, grid: { sl, tp, trail }, top1: { sl, tp, trail, buildEndFund }, top3: [ { kind, sl, tp, trail } ], determinismHash, savedAt }
+  // WALANG status, stopReason, screeningCount, finalPassCount dito — hindi nya fields yun, sa summary yun.
+  // Tinatawag to ng hook sa AutoRun.js (HIWALAY na task) sa dulo ng BAWAT successful round, agad-agad — hindi hihintayin yung dulo ng run. Kaya pag nag-crash / nag-STOP / nag-brownout sa Round 3, naka-save na yung Round 1 at Round 2.
+  async function saveAutoRunRound(roundData){
+    if(!roundData || typeof roundData !== "object"){
+      oneFailLog("DB SAVE FAIL — round, hindi object (runId: (wala)).");
+      return false;
+    }
+    if(!roundData.runId){
+      oneFailLog("DB SAVE FAIL — round, walang runId.");
+      return false;
+    }
+    if(typeof roundData.round !== "number"){
+      oneFailLog("DB SAVE FAIL — round, round hindi numero (runId: " + String(roundData.runId) + ").");
+      return false;
+    }
+    var payload = {
+      kind: "round",
+      runId: roundData.runId,
+      round: roundData.round,
+      grids: roundData.grids,
+      top1: roundData.top1,
+      top3: roundData.top3,
+      determinismHash: roundData.determinismHash || "",
+      savedAt: roundData.savedAt || new Date().toISOString()
+    };
+    return postToDb(payload, "DB SAVE FAIL — round (runId: " + String(roundData.runId) + ", round: " + String(roundData.round) + ")");
+  }
+  // saveAutoRunSummary(summaryData) — summary record LANG. Tumatanggap ng 1 object, nag-POST sa PHP, nagbabalik ng true / false (Promise).
+  // summaryData, LAHAT galing sa caller — hindi nagco-compute dito:
+  //   { runId, status, stopReason, screeningCount, finalPassCount, determinismHash, savedAt }
+  // WALANG round, grid, top1, top3 dito — hindi nya fields yun, sa per-round yun.
+  // Tinatawag to ng hook sa AutoRun.js (HIWALAY na task) 1 beses lang sa dulo ng AUTO RUN.
+  async function saveAutoRunSummary(summaryData){
+    if(!summaryData || typeof summaryData !== "object"){
+      oneFailLog("DB SAVE FAIL — summary, hindi object (runId: (wala)).");
+      return false;
+    }
+    if(!summaryData.runId){
+      oneFailLog("DB SAVE FAIL — summary, walang runId.");
+      return false;
+    }
+    if(typeof summaryData.status !== "string"){
+      oneFailLog("DB SAVE FAIL — summary, status hindi string (runId: " + String(summaryData.runId) + ").");
+      return false;
+    }
+    var payload = {
+      kind: "summary",
+      runId: summaryData.runId,
+      status: summaryData.status,
+      stopReason: summaryData.stopReason || "",
+      screeningCount: typeof summaryData.screeningCount === "number" ? summaryData.screeningCount : 0,
+      finalPassCount: typeof summaryData.finalPassCount === "number" ? summaryData.finalPassCount : 0,
+      determinismHash: summaryData.determinismHash || "",
+      savedAt: summaryData.savedAt || new Date().toISOString()
+    };
+    return postToDb(payload, "DB SAVE FAIL — summary (runId: " + String(summaryData.runId) + ")");
+  }
+
+// END FILE: Js/DbSave.js
+// ============================================================
+// END FILE [6/10]: DbSave.js
+// ============================================================
+
+// ============================================================
+// START FILE [7/10]: Debug.js
+// ============================================================
+<!-- START FILE: Js/Debug.js -->
+<!-- PATH: C:\xampp\htdocs\djtech\newbuilder\Js\Debug.js -->
+<!-- BATCH 2 — FIX ONLY: Data checks FAIL sa merged 5 coins -->
+<!-- 1 FILE LANG. BAWAL ZIP. -->
+<!-- FIX: checkData() lang — i-group by coin/symbol bago i-check ang t. -->
+<!-- FIX 2: buildReport() — compute talaga galing sa trades: NetR, PF, MaxDD, Trades/day, Per-coin. -->
+<!-- HUWAG GALAWIN: Invariants, Zero-cost, Lookahead, Reconciliation, Performance, Report, Determinism. -->
+<!-- SOURCE OF TRUTH: CHAT PASTE -->
+(function(){
+  "use strict";
+
+  function isNum(v){ return typeof v === "number" && isFinite(v); }
+  function getCandles(input){
+    if(!input) return [];
+    if(Array.isArray(input)) return input;
+    if(Array.isArray(input.candles)) return input.candles;
+    if(Array.isArray(input.data)) return input.data;
+    return [];
+  }
+  function getTrades(input){
+    if(!input) return [];
+    if(Array.isArray(input.trades)) return input.trades;
+    if(Array.isArray(input)) return [];
+    return [];
+  }
+  function getCoin(c){
+    if(!c || typeof c !== "object") return "__single__";
+    if(typeof c.coin === "string" && c.coin !== "") return c.coin;
+    if(typeof c.symbol === "string" && c.symbol !== "") return c.symbol;
+    return "__single__";
+  }
+  function resolveHash(input){
+    var core = (typeof window !== "undefined" && window.DJTECH_CORE) ? window.DJTECH_CORE : null;
+    if(core){
+      if(typeof core.determinismHash === "string" && core.determinismHash !== "") return core.determinismHash;
+      if(typeof core.determinism_hash === "string" && core.determinism_hash !== "") return core.determinism_hash;
+      var fns = ["determinismHash", "getHash", "hash", "configHash"];
+      for(var i = 0; i < fns.length; i++){
+        var fn = core[fns[i]];
+        if(typeof fn !== "function") continue;
+        try{
+          var r = fn.call(core, input);
+          if(typeof r === "string" && r !== "") return r;
+          if(r && typeof r.hash === "string" && r.hash !== "") return r.hash;
+          if(r && typeof r.determinismHash === "string" && r.determinismHash !== "") return r.determinismHash;
+        }catch(e){}
+      }
+    }
+    return null;
+  }
+
+  function checkInvariants(input){
+    var errors = [];
+    var trades = getTrades(input);
+    var candles = getCandles(input);
+    if(!Array.isArray(candles)) errors.push("Invariants: candles hindi array.");
+    for(var i = 0; i < trades.length; i++){
+      var t = trades[i];
+      if(!t || typeof t !== "object"){ errors.push("Invariants: trade " + i + " hindi object."); continue; }
+      if(t.entry !== undefined && t.exit !== undefined && isNum(t.entry) && isNum(t.exit)){
+        if(t.exit < t.entry && !t.short && t.direction !== "short"){ /* long exit below entry is allowed only if loss — do not fail here */ }
+      }
+      if(t.netR !== undefined && !isNum(t.netR)) errors.push("Invariants: trade " + i + " netR hindi number.");
+      if(t.entryPrice !== undefined && !isNum(t.entryPrice)) errors.push("Invariants: trade " + i + " entryPrice hindi number.");
+    }
+    return { pass: errors.length === 0, errors: errors };
+  }
+
+  function checkZeroCost(input){
+    var errors = [];
+    var trades = getTrades(input);
+    for(var i = 0; i < trades.length; i++){
+      var t = trades[i];
+      if(!t || typeof t !== "object") continue;
+      // Zero-cost check: kung may fee/slippage fields, dapat number at >= 0.
+      if(t.fee !== undefined && (!isNum(t.fee) || t.fee < 0)) errors.push("Zero-cost: trade " + i + " fee mali.");
+      if(t.slippage !== undefined && (!isNum(t.slippage) || t.slippage < 0)) errors.push("Zero-cost: trade " + i + " slippage mali.");
+      if(t.cost !== undefined && (!isNum(t.cost) || t.cost < 0)) errors.push("Zero-cost: trade " + i + " cost mali.");
+    }
+    return { pass: errors.length === 0, errors: errors };
+  }
+
+  function checkLookahead(input){
+    var errors = [];
+    var candles = getCandles(input);
+    var trades = getTrades(input);
+    // Lookahead canary: trade time dapat nasa loob ng candles range, hindi future.
+    if(candles.length && trades.length){
+      var first = candles[0] ? candles[0].t : null;
+      var last = candles[candles.length - 1] ? candles[candles.length - 1].t : null;
+      for(var i = 0; i < trades.length; i++){
+        var tt = trades[i] ? (trades[i].t !== undefined ? trades[i].t : trades[i].entryTime) : null;
+        if(isNum(tt) && isNum(first) && isNum(last)){
+          if(tt < first || tt > last) errors.push("Lookahead: trade " + i + " t nasa labas ng candles range.");
+        }
+      }
+    }
+    return { pass: errors.length === 0, errors: errors };
+  }
+
+  function checkReconciliation(input){
+    var errors = [];
+    var trades = getTrades(input);
+    var candles = getCandles(input);
+    // Reconciliation: kung may summary counts sa input, dapat tumugma sa trades.length.
+    if(input && typeof input === "object" && !Array.isArray(input)){
+      if(input.tradesCount !== undefined && input.tradesCount !== trades.length) errors.push("Reconciliation: tradesCount hindi tumutugma sa trades.length.");
+      if(input.candlesCount !== undefined && input.candlesCount !== candles.length) errors.push("Reconciliation: candlesCount hindi tumutugma sa candles.length.");
+    }
+    return { pass: errors.length === 0, errors: errors };
+  }
+
+  // FIX ONLY: checkData — group by coin/symbol first.
+  // Merged 5 coins: natural na uulit ang t across coins (boundaries 172320 / 344640 / 516961 / 689282).
+  // FAIL lang pag umulit / bumaba ang t sa LOOB ng parehong coin.
+  // Pag walang coin field: lumang behavior — 1 coin lang.
+  function checkData(input){
+    var errors = [];
+    var candles = getCandles(input);
+    if(!Array.isArray(candles) || candles.length === 0){
+      return { pass: false, errors: ["Data: walang candles."] };
+    }
+    var groups = {};
+    var order = [];
+    for(var i = 0; i < candles.length; i++){
+      var c = candles[i];
+      if(!c || typeof c !== "object"){ errors.push("Data: candle " + i + " hindi object."); continue; }
+      var key = getCoin(c);
+      if(!groups[key]){ groups[key] = []; order.push(key); }
+      groups[key].push({ c: c, idx: i });
+    }
+    for(var gi = 0; gi < order.length; gi++){
+      var key = order[gi];
+      var list = groups[key];
+      var prevT = null;
+      var seen = {};
+      for(var j = 0; j < list.length; j++){
+        var item = list[j];
+        var cc = item.c;
+        var idx = item.idx;
+        var t = cc.t;
+        if(t === undefined || t === null || (!isNum(t) && typeof t !== "string")){
+          errors.push("Data: candle " + idx + " (" + key + ") t missing / hindi valid.");
+          continue;
+        }
+        var tn = isNum(t) ? t : Date.parse(t);
+        if(!isNum(tn) || !isFinite(tn)){
+          errors.push("Data: candle " + idx + " (" + key + ") t hindi ma-parse.");
+          continue;
+        }
+        if(seen[tn]){
+          errors.push("Data: candle " + idx + " (" + key + ") duplicate t " + tn + " sa loob ng parehong coin.");
+          continue;
+        }
+        seen[tn] = true;
+        if(prevT !== null && tn <= prevT){
+          errors.push("Data: candle " + idx + " (" + key + ") t hindi tumataas (" + tn + " <= " + prevT + ") sa loob ng parehong coin.");
+        }
+        prevT = tn;
+        var o = cc.o, h = cc.h, l = cc.l, cl = cc.c, v = cc.v;
+        if(!isNum(o) || !isNum(h) || !isNum(l) || !isNum(cl)){
+          errors.push("Data: candle " + idx + " (" + key + ") o/h/l/c may mali / hindi number.");
+          continue;
+        }
+        if(v !== undefined && (!isNum(v) || v < 0)){
+          errors.push("Data: candle " + idx + " (" + key + ") v mali (negative / hindi number).");
+        }
+        if(h < l) errors.push("Data: candle " + idx + " (" + key + ") h < l.");
+        if(h < o || h < cl) errors.push("Data: candle " + idx + " (" + key + ") h mas mababa sa o/c.");
+        if(l > o || l > cl) errors.push("Data: candle " + idx + " (" + key + ") l mas mataas sa o/c.");
+      }
+    }
+    return { pass: errors.length === 0, errors: errors };
+  }
+
+  function checkPerformance(input){
+    var errors = [];
+    var candles = getCandles(input);
+    var trades = getTrades(input);
+    if(candles.length === 0) errors.push("Performance: walang candles.");
+    // Performance: hindi ito FAIL sa dami lang — FAIL lang pag walang data.
+    return { pass: errors.length === 0, errors: errors, candles: candles.length, trades: trades.length };
+  }
+
+  // FIX ONLY: buildReport() — mag-compute talaga galing sa trades, hindi 0 / (wala) / candles lang.
+  // NetR = sum pnlR, PF = grossProfit/grossLoss, MaxDD = max drawdown sa equity curve,
+  // Trades/day = Trades / bilang ng araw sa trades period, Per-coin = Trades/NetR/PF/MaxDD per coin.
+  // Huwag i-PASS pag 0 yung compute pero may trades — FAIL pag hindi ma-compute.
+  function buildReport(input){
+    var candles = getCandles(input);
+    var trades = getTrades(input);
+    var checks = [
+      checkInvariants(input),
+      checkZeroCost(input),
+      checkLookahead(input),
+      checkReconciliation(input),
+      checkData(input),
+      checkPerformance(input)
+    ];
+    var errors = [];
+    for(var i = 0; i < checks.length; i++){ errors = errors.concat(checks[i].errors || []); }
+    // --- Compute galing sa trades ---
+    var netR = 0, grossProfit = 0, grossLoss = 0, peak = 0, cum = 0, max_dd = 0;
+    var computeFail = false;
+    for(var ti = 0; ti < trades.length; ti++){
+      var tr = trades[ti];
+      var nr = null;
+      if(tr && isNum(tr.netR)) nr = tr.netR;
+      else if(tr && isNum(tr.pnlR)) nr = tr.pnlR;
+      else if(tr && isNum(tr.r)) nr = tr.r;
+      else { computeFail = true; continue; }
+      netR += nr;
+      cum += nr;
+      if(cum > peak) peak = cum;
+      var dd = peak - cum;
+      if(dd > max_dd) max_dd = dd;
+      if(nr > 0) grossProfit += nr;
+      else if(nr < 0) grossLoss += -nr;
+    }
+    var pf = grossLoss > 0 ? grossProfit / grossLoss : (grossProfit > 0 ? 9999 : 0);
+    if(trades.length > 0 && computeFail){ errors.push("Report: hindi ma-compute — may trade na walang numeric netR / pnlR / r."); }
+    if(trades.length > 0 && (!isNum(netR) || !isNum(pf) || !isNum(max_dd))){ errors.push("Report: hindi ma-compute — NetR / PF / MaxDD NaN kahit may trades."); }
+    // Trades / day: bilang ng araw sa trades period (first trade -> last trade, inclusive).
+    var trades_per_day = null;
+    if(trades.length){
+      var firstMs = null, lastMs = null;
+      for(var td = 0; td < trades.length; td++){
+        var tt = trades[td] ? (trades[td].t !== undefined ? trades[td].t : trades[td].entryTime) : null;
+        var ms = isNum(tt) ? tt : Date.parse(tt);
+        if(!isNum(ms) || !isFinite(ms)) continue;
+        if(firstMs === null || ms < firstMs) firstMs = ms;
+        if(lastMs === null || ms > lastMs) lastMs = ms;
+      }
+      if(firstMs !== null && lastMs !== null){
+        var days = Math.max(1, Math.floor((lastMs - firstMs) / 86400000) + 1);
+        trades_per_day = trades.length / days;
+      }
+    } else {
+      trades_per_day = 0;
+    }
+    // Per-coin: Trades, NetR, PF, MaxDD — hindi candles lang.
+    var perCoinTrades = {};
+    for(var pci = 0; pci < trades.length; pci++){
+      var tk = getCoin(trades[pci]);
+      if(!perCoinTrades[tk]) perCoinTrades[tk] = [];
+      perCoinTrades[tk].push(trades[pci]);
+    }
+    var perCoinCandles = {};
+    for(var ci = 0; ci < candles.length; ci++){ var k = getCoin(candles[ci]); perCoinCandles[k] = (perCoinCandles[k] || 0) + 1; }
+    var per_coin_summary = [];
+    var allCoinKeys = {};
+    for(var a in perCoinTrades){ if(Object.prototype.hasOwnProperty.call(perCoinTrades, a)) allCoinKeys[a] = true; }
+    for(var b in perCoinCandles){ if(Object.prototype.hasOwnProperty.call(perCoinCandles, b)) allCoinKeys[b] = true; }
+    for(var key in allCoinKeys){
+      if(!Object.prototype.hasOwnProperty.call(allCoinKeys, key)) continue;
+      var ct = perCoinTrades[key] || [];
+      var cNet = 0, cGP = 0, cGL = 0, cPeak = 0, cCum = 0, cMaxDD = 0;
+      for(var cti = 0; cti < ct.length; cti++){
+        var cnr = isNum(ct[cti].netR) ? ct[cti].netR : (isNum(ct[cti].pnlR) ? ct[cti].pnlR : (isNum(ct[cti].r) ? ct[cti].r : 0));
+        cNet += cnr; cCum += cnr;
+        if(cCum > cPeak) cPeak = cCum;
+        var cdd = cPeak - cCum;
+        if(cdd > cMaxDD) cMaxDD = cdd;
+        if(cnr > 0) cGP += cnr; else if(cnr < 0) cGL += -cnr;
+      }
+      var cPF = cGL > 0 ? cGP / cGL : (cGP > 0 ? 9999 : 0);
+      per_coin_summary.push({ coin: key, Trades: ct.length, NetR: cNet, PF: cPF, MaxDD: cMaxDD, candles: perCoinCandles[key] || 0 });
+    }
+    var pass = errors.length === 0;
+    // Huwag i-PASS pag may trades pero 0 lahat ng compute at walang maipakitang per-coin trades.
+    if(trades.length > 0 && per_coin_summary.length === 0){ errors.push("Report: may trades pero walang per-coin compute."); pass = false; }
+    var first_failing_trade = null;
+    if(!pass && trades.length){
+      for(var fj = 0; fj < trades.length; fj++){
+        if(trades[fj] && (trades[fj].netR !== undefined && !isNum(trades[fj].netR))){ first_failing_trade = trades[fj]; break; }
+      }
+    }
+    var hash = resolveHash(input);
+    var report = {
+      pass: pass,
+      core_hash: hash,
+      config_hash: hash,
+      data_hash: hash,
+      determinismHash: hash,
+      errors: errors,
+      first_failing_trade: first_failing_trade,
+      per_coin_summary: per_coin_summary,
+      per_coin: per_coin_summary,
+      max_dd: max_dd,
+      maxDD: max_dd,
+      netR: netR,
+      NetR: netR,
+      pf: pf,
+      PF: pf,
+      trades_per_day: trades_per_day,
+      trades: trades.length,
+      candles: candles.length,
+      final_note: pass ? "PASS" : "FAIL — " + errors.slice(0, 3).join(" | "),
+      finalNote: pass ? "PASS" : "FAIL — " + errors.slice(0, 3).join(" | ")
+    };
+    return report;
+  }
+
+  function runDebug(input){
+    return buildReport(input);
+  }
+
+  if(typeof window !== "undefined"){
+    window.DJTECH_DEBUG = {
+      checkInvariants: checkInvariants,
+      checkZeroCost: checkZeroCost,
+      checkLookahead: checkLookahead,
+      checkReconciliation: checkReconciliation,
+      checkData: checkData,
+      checkPerformance: checkPerformance,
+      buildReport: buildReport,
+      runDebug: runDebug
+    };
+  }
+  if(typeof module !== "undefined" && module.exports){
+    module.exports = { checkInvariants: checkInvariants, checkZeroCost: checkZeroCost, checkLookahead: checkLookahead, checkReconciliation: checkReconciliation, checkData: checkData, checkPerformance: checkPerformance, buildReport: buildReport, runDebug: runDebug };
+  }
+})();
+<!-- END FILE: Js/Debug.js -->
+// ============================================================
+// END FILE [7/10]: Debug.js
+// ============================================================
+
+// ============================================================
+// START FILE [8/10]: Golden-Trail-Test.js
+// ============================================================
+<!-- START FILE: Tools/golden-trail-test.js -->
+<!-- PATH: C:\xampp\htdocs\djtech\newbuilder\Tools\golden-trail-test.js -->
+<!-- FILENAME LOCK: Tools/golden-trail-test.js lang. BAGO. Replace lang, huwag palitan. -->
+<!-- ANO GINAGAWA NG FILE NA TO: -->
+<!--   GOLDEN TEST lang. Tawagin yung totoong Js/Core.js, hindi kopya, hindi sariling simulate. -->
+<!--   Case 1-11. I-print EXPECTED vs ACTUAL, PASS / FAIL per case. 1 FAIL = FAIL all. -->
+<!--   Hindi sya nagko-compute ng strategy. Hindi sya nag-LOCK. HUNT pa rin, hindi FINAL PASS. -->
+<!-- PAANO BASAHIN YUNG CASES: -->
+<!--   Entry 100 palagi, slDist 10 palagi maliban kung nakasulat. Bars: t = 0, 1800000, 3600000, ... (M30). -->
+<!--   Case 10: gap-fill sa trail stop mismo — open == stop (95). Case 11: gap-fill sa open — open (92) lampas sa trail stop (95), fill sa open. -->
+<!--   Case 9: funding_R lang yung chine-check (-0.01 long / +0.01 short), hindi netR. Funding formula, nasa Core. -->
+<!-- PAANO I-RUN SA BROWSER (XAMPP): -->
+<!--   1) I-save sa C:\xampp\htdocs\djtech\newbuilder\Tools\golden-trail-test.js -->
+<!--   2) Sa Newbuilder.html, bago yung test script, i-load: <script src="Js/Core.js"></script> -->
+<!--      tapos <script src="Tools/golden-trail-test.js"></script> -->
+<!--   3) Buksan http://localhost/djtech/newbuilder/Newbuilder.html, buksan DevTools Console (F12). -->
+<!--      Makikita mo yung 11 cases + TOTAL. O kaya i-paste yung buong file sa Console pagkatapos i-load yung Core.js. -->
+<!--   4) PASS = lahat ng 11 PASS. 1 FAIL = FAIL all — huwag i-save yung Core/Hunt hangga't hindi PASS lahat. -->
+(function(){
+  "use strict";
+  function getCore(){
+    if(typeof window !== "undefined" && window.DJTECH_CORE) return window.DJTECH_CORE;
+    if(typeof module !== "undefined" && module.exports && module.exports.simulate) return module.exports;
+    return null;
+  }
+  function bar(t, o, h, l, c){ return { t: t, o: o, h: h, l: l, c: c }; }
+  var M30 = 1800000;
+  function close(a, b){ return Math.abs(a - b) < 0.000001; }
+  function run(){
+    var Core = getCore();
+    if(!Core || typeof Core.simulate !== "function"){
+      console.log("[GOLDEN] FAIL — DJTECH_CORE.simulate wala. I-load muna Js/Core.js. Bawal kopya, bawal sariling simulate.");
+      return { pass: false, cases: [], reason: "Core wala" };
+    }
+    var cases = [];
+    function check(name, actual, exp){
+      var ok = true;
+      if(exp.exitBarIndex !== undefined && actual.exitBarIndex !== exp.exitBarIndex) ok = false;
+      if(exp.exitPrice !== undefined && !close(actual.exitPrice, exp.exitPrice)) ok = false;
+      if(exp.exitReason !== undefined && actual.exitReason !== exp.exitReason) ok = false;
+      if(exp.netR !== undefined && !close(actual.netR, exp.netR)) ok = false;
+      if(exp.funding_R !== undefined && !close(actual.funding_R, exp.funding_R)) ok = false;
+      if(exp.exited !== undefined && actual.exited !== exp.exited) ok = false;
+      cases.push({ name: name, pass: ok, expected: exp, actual: { exited: actual.exited, exitBarIndex: actual.exitBarIndex, exitPrice: actual.exitPrice, exitReason: actual.exitReason, netR: actual.netR, funding_R: actual.funding_R } });
+      console.log("[GOLDEN] " + (ok ? "PASS" : "FAIL") + " — " + name + " | EXPECTED " + JSON.stringify(exp) + " | ACTUAL " + JSON.stringify({ exited: actual.exited, exitBarIndex: actual.exitBarIndex, exitPrice: actual.exitPrice, exitReason: actual.exitReason, netR: actual.netR, funding_R: actual.funding_R }));
+      return ok;
+    }
+    var base = { entryPrice: 100, feeR: 0, slippageR: 0, slDist: 10, entryTime: 0 };
+
+    // Case 1 — SL hit, long. Bar1 low 89 <= stop 90 -> exit 90, -1R.
+    check("Case 1 SL long", Core.simulate({ bars: [bar(0,100,101,99,100), bar(M30,100,102,89,95)], direction: "long", slPrice: 90, tpPrice: 130, trailDist: null, feeR: 0, slippageR: 0, slDist: 10, entryTime: 0, entryPrice: 100 }),
+      { exited: true, exitBarIndex: 1, exitPrice: 90, exitReason: "SL", netR: -1 });
+    // Case 2 — TP hit, long. Bar1 high 121 >= TP 120 -> exit 120, +2R.
+    check("Case 2 TP long", Core.simulate({ bars: [bar(0,100,101,99,100), bar(M30,100,121,99,118)], direction: "long", slPrice: 90, tpPrice: 120, trailDist: null, feeR: 0, slippageR: 0, slDist: 10, entryTime: 0, entryPrice: 100 }),
+      { exited: true, exitBarIndex: 1, exitPrice: 120, exitReason: "TP", netR: 2 });
+    // Case 3 — Same-bar SL wins. Bar0 high 115 + low 85 sabay -> SL, hindi TP.
+    check("Case 3 Same-bar SL wins", Core.simulate({ bars: [bar(0,100,115,85,100)], direction: "long", slPrice: 90, tpPrice: 110, trailDist: null, feeR: 0, slippageR: 0, slDist: 10, entryTime: 0, entryPrice: 100 }),
+      { exited: true, exitBarIndex: 0, exitPrice: 90, exitReason: "SL", netR: -1 });
+    // Case 4 — SL hit, short. Bar1 high 111 >= stop 110 -> exit 110, -1R.
+    check("Case 4 SL short", Core.simulate({ bars: [bar(0,100,105,99,100), bar(M30,100,111,95,98)], direction: "short", slPrice: 110, tpPrice: 80, trailDist: null, feeR: 0, slippageR: 0, slDist: 10, entryTime: 0, entryPrice: 100 }),
+      { exited: true, exitBarIndex: 1, exitPrice: 110, exitReason: "SL", netR: -1 });
+    // Case 5 — TP hit, short. Bar1 low 79 <= TP 80 -> exit 80, +2R.
+    check("Case 5 TP short", Core.simulate({ bars: [bar(0,100,105,99,100), bar(M30,100,105,79,82)], direction: "short", slPrice: 110, tpPrice: 80, trailDist: null, feeR: 0, slippageR: 0, slDist: 10, entryTime: 0, entryPrice: 100 }),
+      { exited: true, exitBarIndex: 1, exitPrice: 80, exitReason: "TP", netR: 2 });
+    // Case 6 — Trail mula sa naunang bars lang + SL mas mahigpit wins. trailDist 20, best Bar0=105 -> trail stop 85, SL 90 mas mahigpit -> stop 90. Bar2 low 88 <= 90 -> exit 90, -1R.
+    check("Case 6 Trail prior bars + SL tighter wins", Core.simulate({ bars: [bar(0,100,105,99,102), bar(M30,105,106,98,103), bar(2*M30,106,108,88,95)], direction: "long", slPrice: 90, tpPrice: 130, trailDist: 20, feeR: 0, slippageR: 0, slDist: 10, entryTime: 0, entryPrice: 100 }),
+      { exited: true, exitBarIndex: 2, exitPrice: 90, exitReason: "SL", netR: -1 });
+    // Case 7 — Trail mas mahigpit wins. trailDist 10, best Bar0=110 -> trail stop 100 > SL 90 -> stop 100. Bar1 low 100 <= 100 -> exit 100, 0R, TRAIL.
+    check("Case 7 Trail tighter wins", Core.simulate({ bars: [bar(0,100,110,99,108), bar(M30,110,112,100,105)], direction: "long", slPrice: 90, tpPrice: 200, trailDist: 10, feeR: 0, slippageR: 0, slDist: 10, entryTime: 0, entryPrice: 100 }),
+      { exited: true, exitBarIndex: 1, exitPrice: 100, exitReason: "TRAIL", netR: 0 });
+    // Case 8 — Trail: fee=0, slippage=0, exit Bar3, -0.5R. trailDist 20. Best: Bar0 110, Bar1 115, Bar2 114 -> trail stop Bar3 = 115-20 = 95. Bar3 low 94 <= 95 -> exit 95, (95-100)/10 = -0.5R.
+    check("Case 8 Trail", Core.simulate({ bars: [bar(0,100,110,99,105), bar(M30,105,115,100,112), bar(2*M30,112,114,110,113), bar(3*M30,118,119,94,96)], direction: "long", slPrice: 90, tpPrice: 200, trailDist: 20, feeR: 0, slippageR: 0, slDist: 10, entryTime: 0, entryPrice: 100 }),
+      { exited: true, exitBarIndex: 3, exitPrice: 95, exitReason: "TRAIL", netR: -0.5 });
+    // Case 9a — Funding long: funding_R -0.01R. rate 0.001 x mark 100 / denom 10 = 0.01. Long: bawas.
+    check("Case 9 Funding long", Core.simulate({ bars: [bar(0,100,101,99,100), bar(M30,100,131,99,125)], direction: "long", slPrice: 90, tpPrice: 130, trailDist: null, feeR: 0, slippageR: 0, slDist: 10, entryTime: 0, entryPrice: 100, fundingEvents: [{ t: M30, rate: 0.001, mark: 100 }] }),
+      { exited: true, exitBarIndex: 1, exitPrice: 130, exitReason: "TP", netR: 2.99, funding_R: -0.01 });
+    // Case 9b — Funding short: funding_R +0.01R. Short: dagdag.
+    check("Case 9 Funding short", Core.simulate({ bars: [bar(0,100,105,99,100), bar(M30,100,105,69,72)], direction: "short", slPrice: 110, tpPrice: 70, trailDist: null, feeR: 0, slippageR: 0, slDist: 10, entryTime: 0, entryPrice: 100, fundingEvents: [{ t: M30, rate: 0.001, mark: 100 }] }),
+      { exited: true, exitBarIndex: 1, exitPrice: 70, exitReason: "TP", netR: 3.01, funding_R: 0.01 });
+    // Case 10 — Gap-fill stop: exit 95, -0.5R. Trail stop Bar1 = best Bar0 (115) - 20 = 95. Open Bar1 == stop 95 -> fill sa open 95.
+    check("Case 10 Gap-fill stop", Core.simulate({ bars: [bar(0,100,115,99,110), bar(M30,95,96,94,95)], direction: "long", slPrice: 90, tpPrice: 200, trailDist: 20, feeR: 0, slippageR: 0, slDist: 10, entryTime: 0, entryPrice: 100 }),
+      { exited: true, exitBarIndex: 1, exitPrice: 95, exitReason: "TRAIL", netR: -0.5 });
+    // Case 11 — Gap-fill open: exit 92, -0.8R. Trail stop Bar1 = 95. Open Bar1 = 92, lampas sa stop -> fill sa open 92, hindi sa stop 95.
+    check("Case 11 Gap-fill open", Core.simulate({ bars: [bar(0,100,115,99,110), bar(M30,92,93,91,92)], direction: "long", slPrice: 90, tpPrice: 200, trailDist: 20, feeR: 0, slippageR: 0, slDist: 10, entryTime: 0, entryPrice: 100 }),
+      { exited: true, exitBarIndex: 1, exitPrice: 92, exitReason: "TRAIL", netR: -0.8 });
+
+    var fails = 0;
+    for(var i = 0; i < cases.length; i++) if(!cases[i].pass) fails++;
+    var allPass = fails === 0;
+    console.log("[GOLDEN] TOTAL: " + cases.length + " cases, " + (cases.length - fails) + " PASS, " + fails + " FAIL. " + (allPass ? "PASS — lahat PASS." : "FAIL — 1 FAIL = FAIL all. Huwag i-save hangga't hindi PASS lahat."));
+    return { pass: allPass, cases: cases };
+  }
+  if(typeof window !== "undefined"){ window.DJTECH_GOLDEN = { run: run }; }
+  if(typeof module !== "undefined" && module.exports){ module.exports = { run: run }; }
+})();
+<!-- END FILE: Tools/golden-trail-test.js -->
+// ============================================================
+// END FILE [8/10]: Golden-Trail-Test.js
+// ============================================================
+
+// ============================================================
+// START FILE [9/10]: Hunt.js
+// ============================================================
+(function(){
+"use strict";
+// HUNT lang. Merge: Strategy (pili) + DJTECH_SIGNAL (library) + DJTECH_SYSTEM (system). Core.runOne lang exit.
+function isNum(v){ return typeof v==="number" && isFinite(v); }
+function tMs(c){ var t=c?c.t:null; if(isNum(t)) return t; var p=Date.parse(t); return isNum(p)?p:0; }
+function coinOf(c){ if(!c) return "__single__"; if(typeof c.coin==="string"&&c.coin) return c.coin; if(typeof c.symbol==="string"&&c.symbol) return c.symbol; return "__single__"; }
+function dayK(ms){ var d=new Date(ms); return d.getUTCFullYear()+"-"+(d.getUTCMonth()+1)+"-"+d.getUTCDate(); }
+function minD(ms){ var d=new Date(ms); return d.getUTCHours()*60+d.getUTCMinutes(); }
+function perOf(ms,P){ for(var k in P){ if(k==="FINAL") continue; var p=P[k]; if(!p) continue; var f=Date.parse(p.from||p.start), t=Date.parse(p.to||p.end); if(isNum(f)&&isNum(t)&&ms>=f&&ms<=t) return k; } var q=P.FINAL; if(q){ var a=Date.parse(q.from||q.start), b=Date.parse(q.to||q.end); if(isNum(a)&&isNum(b)&&ms>=a&&ms<=b) return "FINAL"; } return null; }
+// "M30"=30, "H1"=60, "H4"=240, "D1"=1440. "M30 from M15" -> unang token.
+function tfMin(n){ if(typeof n!=="string") return null; var t=n.trim().split(/\s+/)[0].toUpperCase(); var m=t.match(/^M(\d+)$/); if(m) return +m[1]; m=t.match(/^H(\d+)$/); if(m) return +m[1]*60; return t==="D1"?1440:null; }
+// Base -> Strategy TF. Kumpleto lang, kung hindi skip. Nasa TF na (median step >= tfMs) -> sorted lang.
+function tfBars(base,tf){ var b=(base||[]).slice().sort(function(x,y){ return tMs(x)-tMs(y); }); if(!b.length) return b; var ms=tf*60000, st=[]; for(var i=1;i<b.length;i++){ var s=tMs(b[i])-tMs(b[i-1]); if(s>0) st.push(s); } st.sort(function(x,y){ return x-y; }); var med=st.length?st[Math.floor(st.length/2)]:ms; if(med>=ms) return b; var need=Math.round(tf/(med/60000)); if(need<1) return []; var bk={}, ord=[]; for(var j=0;j<b.length;j++){ var k=Math.floor(tMs(b[j])/ms)*ms; if(!bk[k]){ bk[k]=[]; ord.push(k); } bk[k].push(b[j]); } var out=[]; for(var q=0;q<ord.length;q++){ var L=bk[ord[q]]; if(L.length!==need) continue; var o=L[0].o, h=-Infinity, l=Infinity, c=L[L.length-1].c, v=0; for(var z=0;z<L.length;z++){ if(L[z].h>h) h=L[z].h; if(L[z].l<l) l=L[z].l; v+=isNum(L[z].v)?L[z].v:0; } out.push({t:ord[q],o:o,h:h,l:l,c:c,v:v,coin:coinOf(L[0])}); } return out; }
+// Araw-araw na bars, mula base — para sa trend.
+function d1Bars(base){ var b=(base||[]).slice().sort(function(x,y){ return tMs(x)-tMs(y); }); var bk={}, ord=[]; for(var i=0;i<b.length;i++){ var d=new Date(tMs(b[i])); var k=Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate()); if(!bk[k]){ bk[k]=[]; ord.push(k); } bk[k].push(b[i]); } var out=[]; for(var q=0;q<ord.length;q++){ var L=bk[ord[q]], o=L[0].o, h=-Infinity, l=Infinity, c=L[L.length-1].c; for(var z=0;z<L.length;z++){ if(L[z].h>h) h=L[z].h; if(L[z].l<l) l=L[z].l; } out.push({t:ord[q],o:o,h:h,l:l,c:c}); } return out; }
+// EMA, seed = SMA. null hangga't hindi buo yung seed.
+function ema(c,p){ var out=[], e=null; for(var i=0;i<c.length;i++){ if(i+1<p){ out.push(null); continue; } if(i+1===p){ var s=0; for(var j=0;j<p;j++) s+=c[j]; e=s/p; out.push(e); continue; } var k=2/(p+1); e=c[i]*k+e*(1-k); out.push(e); } return out; }
+function fetchCandles(coin,from,to){ return fetch("PHP/candles.php?action=candles&coin="+encodeURIComponent(coin)+"&from="+encodeURIComponent(from||"")+"&to="+encodeURIComponent(to||"")).then(function(r){ return r.json(); }); }
+function saveHuntLogs(pl){ if(typeof fetch==="undefined") return Promise.resolve({ok:false,reason:"PHP/logger.php wala pa — HAYAAAN MUNA, hindi FAIL"}); return fetch("PHP/logger.php",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(pl)}).then(function(r){ return r.json(); }).catch(function(){ return {ok:false,reason:"PHP/logger.php wala pa — HAYAAAN MUNA, hindi FAIL"}; }); }
+function errResult(e,n){ return {pass:false,errors:e,logs:e,combos:[],candles:n||0,candles_m30:0,candles_tf:0,passing:0,finalOff:false}; }
+
+function runHunt(o){
+  o=o||{}; var cin=o.candles||[], s=o.strategy||{};
+  var SG=o.signal||o.signalJson||(typeof window!=="undefined"?window.DJTECH_SIGNAL:null)||null;
+  var SY=o.system||o.systemJson||(typeof window!=="undefined"?window.DJTECH_SYSTEM:null)||null;
+  var cfg=o.config||{}, errors=[], logs=[];
+  function log(m){ logs.push(m); }
+  if(!SG||!SG.signals) return errResult(["Signal.json wala / kulang — ipasa sa runHunt({ signal })"], cin.length);
+  if(!SY) return errResult(["System.json wala / kulang — ipasa sa runHunt({ system })"], cin.length);
+  var Core=(typeof window!=="undefined"&&window.DJTECH_CORE)?window.DJTECH_CORE:null;
+  if(!Core&&typeof module!=="undefined"){ try{ Core=require("./Core.js"); }catch(e){ Core=null; } }
+  if(!Core||!Core.runOne||!Core.atr) return errResult(["Core.runOne wala — HAYAAAN MUNA, hindi FAIL"], cin.length);
+  // Resolve: pili (Strategy) vs library (Signal) vs system (System). Walang hardcode.
+  var tf=tfMin(s.timeframe); if(!tf) return errResult(["timeframe not supported: "+String(s.timeframe)], cin.length);
+  var sName=(typeof s.signal==="string"&&s.signal)?s.signal:(typeof s.signal_name==="string"?s.signal_name:null);
+  if(!sName&&s.entry&&typeof s.entry.type==="string"&&s.entry.type.indexOf("PrevDay")!==-1) sName="PrevDay-breakout"; // FIX 1
+  if(!sName&&s.entry&&typeof s.entry.rule_1_breakout==="string"&&s.entry.rule_1_breakout.indexOf("PrevDay")!==-1) sName="PrevDay-breakout"; // lumang format
+  if(!sName) return errResult(["signal not supported: (walang signal sa Strategy.json)"], cin.length);
+  var sd=SG.signals[sName]; if(!sd) return errResult(["signal not supported: "+sName], cin.length);
+  var tName=(typeof s.trend==="string"&&s.trend)?s.trend:(typeof s.trend_name==="string"?s.trend_name:null);
+  if(!tName&&s.filters&&typeof s.filters.trend_filter==="string") tName=(s.filters.trend_filter==="disabled"?"none":s.filters.trend_filter);
+  if(!tName) tName="none";
+  var td=(SG.trends||{})[tName]; if(!td) return errResult(["trend not supported: "+tName], cin.length);
+  var ssName=(typeof s.session==="string"&&s.session)?s.session:(typeof s.session_name==="string"?s.session_name:null);
+  if(!ssName&&s.session&&typeof s.session.name==="string") ssName=s.session.name;
+  if(!ssName&&s.filters&&s.filters.session&&typeof s.filters.session.name==="string") ssName=s.filters.session.name;
+  if(!ssName) return errResult(["session not supported: (walang session sa Strategy.json)"], cin.length);
+  var se=(SG.sessions||{})[ssName]; if(!se||!isNum(se.start_min)||!isNum(se.end_min)) return errResult(["session not supported: "+ssName], cin.length);
+  var coins=o.coins||SY.coins||s.coins||(s.filters&&s.filters.coins)||[];
+  if(!coins.length) return errResult(["coins: wala sa System.json / Strategy.json"], cin.length);
+  var P=SY.periods||s.periods||{}; if(!P.BUILD) return errResult(["periods: wala sa System.json / Strategy.json"], cin.length);
+  var aP=(SY.atr&&isNum(SY.atr.period))?SY.atr.period:(s.atr&&isNum(s.atr.period)?s.atr.period:null);
+  if(!aP) return errResult(["atr.period: wala sa System.json / Strategy.json"], cin.length);
+  var fee=SY.FEE_A||cfg.FEE_A||cfg.fee||null;
+  if(!fee||!isNum(fee.feePerSide)||!isNum(fee.slippagePerSide)) return errResult(["FEE_A: wala sa System.json / Config — kulang, hindi default"], cin.length);
+  var g=(s.grid&&s.grid.sl&&s.grid.tp&&s.grid.trail)?s.grid:((SY.grid&&SY.grid.sl&&SY.grid.tp&&SY.grid.trail)?SY.grid:{sl:[2,2.5,3],tp:[2,3,4],trail:[null,2,3]}); if(!g.sl||!g.tp||!g.trail) return errResult(["grid: sl/tp/trail wala sa Strategy.json / System.json"], cin.length);
+  var look=isNum(s.lookback)?s.lookback:(s.pre&&isNum(s.pre.lookback_candles)?s.pre.lookback_candles:null);
+  // FIX BUG 1 + BUG 3: combos = grid.sl x tp x trail. Top-level sl/tp/trail para sa renderer (cb.sl, hindi cb.combo.sl lang).
+  // FIX BUG 3: combo may trailing alias + top-level sl/tp/trail/trailing para sa Core, kahit alin yung basahin niya.
+  // DEDUPE GRID — BUG FIX: pag SL [4.5,4.5,4.5] na pare-pareho, 9 lang yung unique (TP 3 x Trail 3), hindi 27.
+  // UGAT NG BASURA: yung until[] key, coin+"/"+sl+"/"+tp+"/"+trail — pag duplicate yung combo, parehong key, kaya yung pang-2ng duplicate, ni-skip habang bukas pa yung trade nung pang-1 (et < until) — kaya 3-4 trades lang, 0% WR, End 2,397.
+  // Kaya dito pa lang, isa lang yung ilalabas per unique SL/TP/Trail. Grid values, galing pa rin sa Strategy.json, hindi binago.
+  var combos=[]; var _seenCombo={};
+  for(var a=0;a<g.sl.length;a++) for(var b=0;b<g.tp.length;b++) for(var c=0;c<g.trail.length;c++){ var _k=g.sl[a]+"|"+g.tp[b]+"|"+String(g.trail[c]); if(_seenCombo[_k]) continue; _seenCombo[_k]=true; combos.push({sl:g.sl[a],tp:g.tp[b],trail:g.trail[c],combo:{sl:g.sl[a],tp:g.tp[b],trail:g.trail[c],trailing:g.trail[c]},trades:[],perPeriod:{},pass:false,Trades:0,NetR:0,PF:0,MaxDD:0,_b:[]}); }
+  var PK=["BUILD","VALIDATE","ROBUSTNESS"];
+  var PK_ALL=["BUILD","VALIDATE","ROBUSTNESS","FINAL"];
+  // FIX BUG 2: FINAL per-coin din, tulad ng BUILD/VALIDATE/ROBUSTNESS. Hindi na flat, hindi na finalOff.
+  for(var ci2=0;ci2<combos.length;ci2++){ for(var pk=0;pk<PK_ALL.length;pk++){ combos[ci2].perPeriod[PK_ALL[pk]]={passCount:0,periodPass:false}; for(var qi=0;qi<coins.length;qi++) combos[ci2].perPeriod[PK_ALL[pk]][coins[qi]]={Trades:0,NetR:0,trades:[],PF:0,MaxDD:0,coinPass:false}; } }
+  var nSig=0;
+  for(var ci=0;ci<coins.length;ci++){
+    var coin=coins[ci], base=[];
+    for(var bi=0;bi<cin.length;bi++) if(coinOf(cin[bi])===coin) base.push(cin[bi]);
+    if(!base.length){ log("Walang candles: "+coin+" — walang trade, hindi FAIL"); continue; }
+    var bars=tfBars(base,tf); if(!bars.length){ log("Walang kumpletong TF bars: "+coin+" — walang trade, hindi FAIL"); continue; }
+    // Trend: EMA mula closed D1. Per signal, huling SARADONG D1 na t < signal t lang. Walang lookahead. (FIX 3)
+    var d1=d1Bars(base), d1c=[], d1e=[];
+    if(td.type!=="none"){ for(var di=0;di<d1.length;di++) d1c.push(d1[di].c); d1e=ema(d1c,td.period||50); }
+    var used={}, until={}; // used: araw na may trade na (shared per coin). until: coin/combo -> ms. (FIX 4)
+    for(var idx=0;idx<bars.length;idx++){
+      var bar=bars[idx], m=minD(tMs(bar));
+      if(m<se.start_min||m>=se.end_min) continue; // session galing Signal.json
+      var dir=null;
+      if(sd.source==="PrevDay"){
+        // PrevDay = previous completed UTC day. High/low mula prev-day bars na nasa session.
+        var pk2=dayK(tMs(bar)-86400000), ph=-Infinity, pl=Infinity, f=false;
+        for(var pj=0;pj<bars.length;pj++){ if(dayK(tMs(bars[pj]))!==pk2) continue; var pm=minD(tMs(bars[pj])); if(pm<se.start_min||pm>=se.end_min) continue; f=true; if(bars[pj].h>ph) ph=bars[pj].h; if(bars[pj].l<pl) pl=bars[pj].l; }
+        if(!f){ log("PrevDay: kulang kahapon ("+pk2+") — walang trade + log, WALANG FALLBACK"); continue; }
+        if(bar.c>ph) dir="long"; else if(bar.c<pl) dir="short"; else continue;
+      } else if(sd.source==="prev N bars"){
+        var N=isNum(look)?look:null; // FIX 2: lookback muna, saka lang type
+        if(!N){ var mN=String(sd.type||"").match(/(\d+)\s*(M\d+|H\d+|D1)/); N=mN?+mN[1]:null; }
+        if(!N) return errResult(["signal not supported: "+sName+" (walang N sa type)"], cin.length);
+        if(idx<N) continue;
+        var wh=-Infinity, wl=Infinity;
+        for(var wj=idx-N;wj<idx;wj++){ if(bars[wj].h>wh) wh=bars[wj].h; if(bars[wj].l<wl) wl=bars[wj].l; }
+        if(bar.c>wh) dir="long"; else if(bar.c<wl) dir="short"; else continue;
+      } else if(sd.type==="OB+FVG"||(sd.entries&&sd.entries.indexOf("OB")!==-1)){
+        // OB-FVG, confluence all: FVG + OB, pareho sa signal bar.
+        if(idx<2) continue;
+        var b2=bars[idx-2], b1=bars[idx-1];
+        if(b2.h<bar.l&&b1.c<b1.o) dir="long"; else if(b2.l>bar.h&&b1.c>b1.o) dir="short"; else continue;
+      } else return errResult(["signal not supported: "+sName+" (type "+String(sd.type)+")"], cin.length);
+      // Trend per signal: huling SARADONG D1 na t < signal t lang.
+      if(td.type!=="none"&&d1.length){
+        var ds=new Date(tMs(bar)); var dayStart=Date.UTC(ds.getUTCFullYear(),ds.getUTCMonth(),ds.getUTCDate());
+        var li=-1; for(var ei=0;ei<d1.length;ei++) if(tMs(d1[ei])<dayStart) li=ei; else break;
+        if(li>=0&&d1e[li]!==null&&d1e[li]!==undefined){
+          if(d1c[li]>d1e[li]&&dir!=="long") continue;
+          if(d1c[li]<d1e[li]&&dir!=="short") continue;
+        }
+      }
+      if(idx+1>=bars.length) continue; // entry = open ng next bar
+      var eb=bars[idx+1], et=tMs(eb), ed=dayK(et);
+      if(used[ed]) continue; // 1 trade / coin / day, first only
+      used[ed]=true; nSig++;
+      var atr=null;
+      try{ atr=Core.atr(bars.slice(0,idx+1),aP); }catch(e){ log("ATR: "+(e&&e.message?e.message:e)+" — ni-skip, hindi FAIL"); continue; }
+      if(!isNum(atr)||atr<=0){ log("ATR <= 0 — ni-skip, hindi FAIL"); continue; }
+      for(var cbx=0;cbx<combos.length;cbx++){
+        var cb=combos[cbx], ck=coin+"/"+cb.combo.sl+"/"+cb.combo.tp+"/"+String(cb.combo.trail); // FIX 4: coin + combo, String(trail) para iba yung null vs 2 vs 3
+        if(isNum(until[ck])&&et<until[ck]) continue; // openUntil PER COMBO PER COIN
+        var R=cb.combo.sl*atr; if(!isNum(R)||R<=0){ log("R <= 0 — ni-skip, hindi FAIL"); continue; }
+        var ep=eb.o, fR=(2*fee.feePerSide*ep)/R, sR=(2*fee.slippagePerSide*ep)/R, res=null;
+        try{ res=Core.runOne({coin:coin,bars:bars.slice(idx+1),direction:dir,combo:{sl:cb.combo.sl,tp:cb.combo.tp,trail:cb.combo.trail,trailing:cb.combo.trail},sl:cb.combo.sl,tp:cb.combo.tp,trail:cb.combo.trail,trailing:cb.combo.trail,atr:atr,fee:{feeR:fR,slippageR:sR},session:{startMin:se.start_min,endMin:se.end_min},entryPrice:ep,entryTime:et}); }catch(e){ log("Core.runOne: "+(e&&e.message?e.message:e)+" — ni-skip, hindi FAIL"); continue; }
+        if(!res) continue;
+        var tr={entryT:et,entryPrice:ep,exitPrice:res.exitPrice,exitTime:res.exitTime,exitReason:res.exitReason,grossR:res.grossR,feeR:res.feeR,slippageR:res.slippageR,funding_R:res.funding_R,netR:res.netR,coin:coin,sl:cb.combo.sl,tp:cb.combo.tp,trail:cb.combo.trail,open:!res.exited,direction:dir,signal:sName};
+        until[ck]=res.exited?(isNum(res.exitTime)?res.exitTime:et):Infinity;
+        var pkey=perOf(et,P);
+        if(pkey){ var sl2=cb.perPeriod[pkey][coin]; if(sl2){ sl2.trades.push(tr); sl2.Trades++; if(isNum(tr.netR)) sl2.NetR+=tr.netR; if(pkey==="BUILD") cb._b.push(tr); } }
+        else log("Trade labas sa periods ("+new Date(et).toISOString()+") — hindi binilang, naka-log");
+      }
+    }
+  }
+  // REPORT LANG: format helper — walang logic / Pass rules na ginalaw. Total Trade = trades, WR = wins/trades*100, Net = NetR, Gross Panalo = sum panalo (netR>0), Gross Talo = sum talo (abs netR<0), PF = Gross Panalo / Gross Talo, MaxDD = MaxDD, passCount = passCount.
+  function fmtR(v){ return (isNum(v)?(v>=0?"+":"")+v.toFixed(2):"0.00")+"R"; }
+  // fmtLine: R LANG. Walang fixed pesos dito — yung pesos, sa equity line lang (dynamic: equity_before * risk). Para iisang PnL lang per combo.
+  function fmtLine(idx,sl,tp,trail,label,trades,wins,grossWin,grossLoss,netR,pf,maxDD,passCount){ var wr=trades>0?(wins/trades*100):0; return "COMBO "+idx+" | SL "+sl+" / TP "+tp+" / Trail "+trail+" | "+label+"\nTotal Trade: "+trades+" | WR: "+wr.toFixed(0)+"% | Net: "+fmtR(netR)+" | Gross Panalo: "+(isNum(grossWin)?grossWin.toFixed(2):"0.00")+"R | Gross Talo: "+(isNum(grossLoss)?grossLoss.toFixed(2):"0.00")+"R | PF: "+(isNum(pf)?pf.toFixed(4):"0.0000")+" | MaxDD: "+(isNum(maxDD)?maxDD.toFixed(2):"0.00")+"R | passCount: "+passCount; }
+  // Pass rules — LOCKED, hindi ginalaw: coinPass = Trades >= minTrades (VALIDATE 20, iba 30) at NetR > 0 at PF >= 1.1. periodPass = passCount >= 4. Combo PASS = BUILD + VALIDATE + ROBUSTNESS lang.
+  // FINAL: compute PF / MaxDD / passCount for display lang, hindi siya kasama sa Combo PASS.
+  for(var x=0;x<combos.length;x++){
+    var cb2=combos[x], cp=true, tt=0, tn=0;
+    for(var y=0;y<PK_ALL.length;y++){
+      var pk3=PK_ALL[y], pc=0;
+      for(var z=0;z<coins.length;z++){
+        var s2=cb2.perPeriod[pk3][coins[z]]; if(!s2) continue;
+        var gp=0, gl=0, peak=0, cum=0, mdd=0, wn=0, ls=0;
+        for(var t2=0;t2<s2.trades.length;t2++){ var nr=s2.trades[t2].netR; if(!isNum(nr)) continue; cum+=nr; if(cum>peak) peak=cum; var dd=peak-cum; if(dd>mdd) mdd=dd; if(nr>0){ gp+=nr; wn++; } else if(nr<0){ gl+=-nr; ls++; } }
+        s2.PF=gl>0?gp/gl:(gp>0?9999:0); s2.MaxDD=mdd; s2.Wins=wn; s2.Losses=ls; s2.winRate=s2.Trades>0?(wn/s2.Trades*100):0; s2.GrossWin=gp; s2.GrossLoss=gl; s2.GrossPanalo=gp; s2.GrossTalo=gl;
+        var mt=(pk3==="VALIDATE")?20:30, cPass=(s2.Trades>=mt)&&(s2.NetR>0)&&(s2.PF>=1.1);
+        s2.coinPass=cPass; if(cPass) pc++;
+        if(pk3==="BUILD"){ tt+=s2.Trades; tn+=s2.NetR; }
+      }
+      cb2.perPeriod[pk3].passCount=pc; cb2.perPeriod[pk3].periodPass=pc>=4; if(PK.indexOf(pk3)!==-1&&pc<4) cp=false;
+      var pTr=0, pNet=0, pWn=0, pLs=0, pGp=0, pGl=0, pAll=[];
+      for(var pz=0;pz<coins.length;pz++){ var ps=cb2.perPeriod[pk3][coins[pz]]; if(!ps) continue; pTr+=ps.Trades; pNet+=ps.NetR; pWn+=ps.Wins||0; pLs+=ps.Losses||0; pGp+=ps.GrossWin||0; pGl+=ps.GrossLoss||0; for(var pt=0;pt<ps.trades.length;pt++) pAll.push(ps.trades[pt]); }
+      pAll.sort(function(a,b){ return (a.exitTime||a.entryT||0)-(b.exitTime||b.entryT||0); });
+      var pPeak=0, pCum=0, pMdd=0; for(var pq=0;pq<pAll.length;pq++){ var pnr=pAll[pq].netR; if(!isNum(pnr)) continue; pCum+=pnr; if(pCum>pPeak) pPeak=pCum; var pdd=pPeak-pCum; if(pdd>pMdd) pMdd=pdd; }
+      cb2.perPeriod[pk3].Trades=pTr; cb2.perPeriod[pk3].NetR=pNet; cb2.perPeriod[pk3].Wins=pWn; cb2.perPeriod[pk3].Losses=pLs; cb2.perPeriod[pk3].winRate=pTr>0?(pWn/pTr*100):0; cb2.perPeriod[pk3].GrossWin=pGp; cb2.perPeriod[pk3].GrossLoss=pGl; cb2.perPeriod[pk3].GrossPanalo=pGp; cb2.perPeriod[pk3].GrossTalo=pGl; cb2.perPeriod[pk3].PF=pGl>0?pGp/pGl:(pGp>0?9999:0); cb2.perPeriod[pk3].MaxDD=pMdd;
+      cb2.perPeriod[pk3].reportLine=fmtLine(x+1,cb2.sl,cb2.tp,cb2.trail,pk3,pTr,pWn,pGp,pGl,pNet,cb2.perPeriod[pk3].PF,pMdd,pc+"/5");
+    }
+    cb2.pass=cp; cb2.Trades=tt; cb2.NetR=tn;
+    var g2=0, l2=0, p3=0, c3=0, md3=0, w2=0, ls2=0;
+    for(var bti=0;bti<cb2._b.length;bti++){ var n3=cb2._b[bti].netR; if(!isNum(n3)) continue; c3+=n3; if(c3>p3) p3=c3; var d3=p3-c3; if(d3>md3) md3=d3; if(n3>0){ g2+=n3; w2++; } else if(n3<0){ l2+=-n3; ls2++; } }
+    cb2.PF=l2>0?g2/l2:(g2>0?9999:0); cb2.MaxDD=md3; cb2.Wins=w2; cb2.Losses=ls2; cb2.winRate=tt>0?(w2/tt*100):0; cb2.GrossWin=g2; cb2.GrossLoss=l2; cb2.GrossPanalo=g2; cb2.GrossTalo=l2; cb2.trades=cb2._b; cb2.reportLine=fmtLine(x+1,cb2.sl,cb2.tp,cb2.trail,"BUILD TOTAL",tt,w2,g2,l2,tn,cb2.PF,md3,(cb2.perPeriod.BUILD?cb2.perPeriod.BUILD.passCount:0)+"/5"); delete cb2._b;
+  }
+  // EQUITY CURVE — FUND + RISK, hindi lang R. Start 2500. Risk per trade = 5% ng CURRENT equity (SY.risk_per_trade, fallback 0.05). equity += netR * riskPesos, riskPesos = equity_before * risk. Pag equity <= 0, RUIN = true, STOP, combo FAIL kahit positive pa NetR. Pass rules, hindi pinalitan — dinagdagan lang ng RUIN = FAIL.
+  var _eqRisk=(isNum(SY.risk_per_trade)?SY.risk_per_trade:(isNum(cfg.risk_per_trade)?cfg.risk_per_trade:0.05));
+  var _eqStart=(isNum(SY.fund)?SY.fund:(isNum(SY.FUND)?SY.FUND:(isNum(cfg.fund)?cfg.fund:(isNum(cfg.FUND)?cfg.FUND:2500))));
+  function fmtPesos2(v){ var s=Math.abs(isNum(v)?v:0).toFixed(2); var parts=s.split("."); parts[0]=parts[0].replace(/\B(?=(\d{3})+(?!\d))/g,","); return parts.join(".")+" pesos"; }
+  // STREAKS: per-period (reset kada period) + FULL (tuloy-tuloy sa buong periods, hindi nire-reset sa period boundary — para hindi ma-double-count yung run na tumawid ng period). Isang losing run = isang beses lang bibilangin pag natapos siya (panalo / breakeven / period-end para sa per-period / end-of-all para sa FULL).
+  function _closeLossRun(cur, st){ if(cur>=5) st.c5++; if(cur>=10) st.c10++; }
+  for(var ex=0;ex<combos.length;ex++){
+    var cbE=combos[ex], eq=_eqStart, peak=_eqStart, maxDDP=0, maxDDPct=0, streak=0, longest=0, ruin=false, pnlP=0, gWinP=0, gLossP=0;
+    var gSt={curL:0,curW:0,longL:0,longW:0,c5:0,c10:0};
+    for(var epy=0;epy<PK_ALL.length;epy++){
+      var pkE=PK_ALL[epy], pStart=eq, pNetP=0, pGWin=0, pGLoss=0, pPeak=peak, pMaxDD=0, pStreak=0, pLongest=0;
+      var pSt={curL:0,curW:0,longL:0,longW:0,c5:0,c10:0};
+      var pTrades=[]; for(var epc=0;epc<coins.length;epc++){ var psE=cbE.perPeriod[pkE][coins[epc]]; if(psE) for(var ept=0;ept<psE.trades.length;ept++) pTrades.push(psE.trades[ept]); }
+      pTrades.sort(function(a,b){ return (a.entryT||0)-(b.entryT||0); });
+      for(var eti=0;eti<pTrades.length;eti++){
+        if(ruin) break;
+        var tE=pTrades[eti], nrE=tE.netR; if(!isNum(nrE)) continue;
+        var riskP=eq*_eqRisk, pesosE=nrE*riskP; tE.pesos=pesosE; tE.equityBefore=eq; eq+=pesosE; tE.equityAfter=eq;
+        pnlP+=pesosE; pNetP+=pesosE;
+        if(nrE>0){ gWinP+=pesosE; pGWin+=pesosE; _closeLossRun(pSt.curL,pSt); _closeLossRun(gSt.curL,gSt); pSt.curL=0; gSt.curL=0; streak=0; pSt.curW++; gSt.curW++; if(pSt.curW>pSt.longW) pSt.longW=pSt.curW; if(gSt.curW>gSt.longW) gSt.longW=gSt.curW; }
+        else if(nrE<0){ gLossP+=-pesosE; pGLoss+=-pesosE; pSt.curW=0; gSt.curW=0; pSt.curL++; gSt.curL++; streak=gSt.curL; if(gSt.curL>longest) longest=gSt.curL; if(pSt.curL>pLongest) pLongest=pSt.curL; if(pSt.curL>pSt.longL) pSt.longL=pSt.curL; if(gSt.curL>gSt.longL) gSt.longL=gSt.curL; }
+        else { _closeLossRun(pSt.curL,pSt); _closeLossRun(gSt.curL,gSt); pSt.curL=0; gSt.curL=0; streak=0; pSt.curW=0; gSt.curW=0; }
+        if(eq>peak) peak=eq; if(eq> pPeak) pPeak=eq;
+        var ddP=peak-eq; if(ddP>maxDDP) maxDDP=ddP;
+        var ddPct=peak>0?(ddP/peak*100):0; if(ddPct>maxDDPct) maxDDPct=ddPct;
+        var pdd=pPeak-eq; if(pdd>pMaxDD) pMaxDD=pdd;
+        if(eq<=0){ ruin=true; break; }
+      }
+      _closeLossRun(pSt.curL,pSt); // per-period: sarado na yung open run dito. FULL (gSt) HINDI — tuloy pa rin sa next period.
+      cbE.perPeriod[pkE].equityStart=pStart; cbE.perPeriod[pkE].equityEnd=eq; cbE.perPeriod[pkE].netPesos=pNetP; cbE.perPeriod[pkE].grossWinPesos=pGWin; cbE.perPeriod[pkE].grossLossPesos=pGLoss; cbE.perPeriod[pkE].maxDDPesos=pMaxDD; cbE.perPeriod[pkE].maxDDPct=pPeak>0?(pMaxDD/pPeak*100):0; cbE.perPeriod[pkE].longestLosing=pLongest; cbE.perPeriod[pkE].longestLooseStrike=pSt.longL; cbE.perPeriod[pkE].currentLooseStrike=pSt.curL; cbE.perPeriod[pkE].longestWinStrike=pSt.longW; cbE.perPeriod[pkE].countStrike5=pSt.c5; cbE.perPeriod[pkE].countStrike10=pSt.c10; cbE.perPeriod[pkE].ruin=ruin;
+      var eqLine="\nStart Fund: "+fmtPesos2(pStart)+" | End Fund: "+fmtPesos2(eq)+" | PnL: "+(pNetP>=0?"+":"-")+fmtPesos2(pNetP)+" (less fees na) | MaxDD: "+fmtPesos2(pMaxDD)+" ("+(pPeak>0?(pMaxDD/pPeak*100):0).toFixed(2)+"%) | Longest Loose Strike: "+pLongest+" trades | RUIN: "+(ruin?"YES":"NO")+"\nLoose: Longest "+pSt.longL+" / Current "+pSt.curL+" / 5+ = "+pSt.c5+" beses / 10+ = "+pSt.c10+" beses / Longest Win "+pSt.longW;
+      cbE.perPeriod[pkE].reportLine=(cbE.perPeriod[pkE].reportLine||"")+eqLine;
+      if(ruin) break;
+    }
+    _closeLossRun(gSt.curL,gSt); // FULL: ngayon lang sarado yung huling open run (pagkatapos ng lahat ng periods / RUIN).
+    cbE.equityStart=_eqStart; cbE.equityEnd=eq; cbE.endFund=eq; cbE.startFund=_eqStart; cbE.pnlPesos=pnlP; cbE.grossWinPesos=gWinP; cbE.grossLossPesos=gLossP; cbE.maxDDPesos=maxDDP; cbE.maxDDPct=maxDDPct; cbE.longestLosing=gSt.longL; cbE.longestLooseStrike=gSt.longL; cbE.currentLooseStrike=gSt.curL; cbE.longestWinStrike=gSt.longW; cbE.countStrike5=gSt.c5; cbE.countStrike10=gSt.c10; cbE.ruin=ruin; cbE.RUIN=ruin;
+    cbE.pass=cbE.pass&&!ruin;
+    cbE.reportLine=(cbE.reportLine||"")+"\nStart Fund: "+fmtPesos2(_eqStart)+" | End Fund: "+fmtPesos2(eq)+" | PnL: "+(pnlP>=0?"+":"-")+fmtPesos2(pnlP)+" (less fees na) | MaxDD: "+fmtPesos2(maxDDP)+" ("+maxDDPct.toFixed(2)+"%) | Longest Loose Strike: "+gSt.longL+" trades | RUIN: "+(ruin?"YES":"NO")+"\nLoose: Longest "+gSt.longL+" / Current "+gSt.curL+" / 5+ = "+gSt.c5+" beses / 10+ = "+gSt.c10+" beses / Longest Win "+gSt.longW;
+  }
+
+  // BUCKETS — STEP 1: galing sa trades (entryT), hindi hardcode. 3M/6M/12M/36M = huling N buwan ng FULL period.
+  // FULL period = P.BUILD.from hanggang P.FINAL.to (fallback: min entryT hanggang max entryT). Months/years = calendar span ng FULL.
+  // Bawat bucket: Trades / NetR / Net Pesos (dynamic 5%, yung tE.pesos na galing sa equity loop) / PF (R-based) / MaxDD Pesos / Loose Longest.
+  // Pesos dito, HINDI fixed 2500/125 — tE.pesos = netR * (equity_before * risk), equity_before galing sa System.js/config.
+  function _bucketStats(allTr, cutoff){
+    var tr=0, netR=0, netP=0, gW=0, gL=0, gWP=0, gLP=0, cum=0, peak=0, mdd=0, curL=0, longL=0;
+    for(var i=0;i<allTr.length;i++){ var trd=allTr[i]; if(!isNum(trd.entryT)||trd.entryT<cutoff) continue; var nr=trd.netR; if(!isNum(nr)) continue; tr++; netR+=nr; var ps=isNum(trd.pesos)?trd.pesos:0; netP+=ps; cum+=ps; if(cum>peak) peak=cum; var dd=peak-cum; if(dd>mdd) mdd=dd; if(nr>0){ gW+=nr; if(ps>0) gWP+=ps; curL=0; } else if(nr<0){ gL+=-nr; if(ps<0) gLP+=-ps; curL++; if(curL>longL) longL=curL; } else { curL=0; } }
+    return {trades:tr, netR:netR, netPesos:netP, grossWinR:gW, grossLossR:gL, grossWinPesos:gWP, grossLossPesos:gLP, pf:(gL>0?gW/gL:(gW>0?9999:0)), maxDDPesos:mdd, looseLongest:longL};
+  }
+  function _monthsAgo(ms, n){ var d=new Date(ms); d.setUTCMonth(d.getUTCMonth()-n); return d.getTime(); }
+  for(var bx=0;bx<combos.length;bx++){
+    var cbB=combos[bx], allB=[];
+    for(var bpk=0;bpk<PK_ALL.length;bpk++){ for(var bc=0;bc<coins.length;bc++){ var bs=cbB.perPeriod[PK_ALL[bpk]][coins[bc]]; if(bs) for(var bt=0;bt<bs.trades.length;bt++) allB.push(bs.trades[bt]); } }
+    allB.sort(function(a,b){ return (a.entryT||0)-(b.entryT||0); });
+    var fStart=Date.parse((P.BUILD&&(P.BUILD.from||P.BUILD.start))||""); var fEnd=Date.parse((P.FINAL&&(P.FINAL.to||P.FINAL.end))||(P.BUILD&&(P.BUILD.to||P.BUILD.end))||"");
+    if(!isNum(fStart)||!isNum(fEnd)){ fStart=allB.length?allB[0].entryT:0; fEnd=allB.length?allB[allB.length-1].entryT:0; }
+    var monthsB=0; if(isNum(fStart)&&isNum(fEnd)&&fEnd>fStart){ var ds=new Date(fStart), de=new Date(fEnd); monthsB=(de.getUTCFullYear()-ds.getUTCFullYear())*12+(de.getUTCMonth()-ds.getUTCMonth())+(de.getUTCDate()-ds.getUTCDate())/30.4375; }
+    if(monthsB<=0&&allB.length) monthsB=allB.length?1:0;
+    var yearsB=monthsB/12, perMonth=monthsB>0?cbB.pnlPesos/monthsB:0, perYear=yearsB>0?cbB.pnlPesos/yearsB:0;
+    cbB.months=monthsB; cbB.years=yearsB; cbB.perMonthAvgPesos=perMonth; cbB.perYearAvgPesos=perYear;
+    cbB.buckets={};
+    var bDefs=[["3M",3],["6M",6],["12M",12],["36M",36]];
+    for(var bd=0;bd<bDefs.length;bd++){ var bName=bDefs[bd][0], bN=bDefs[bd][1]; cbB.buckets[bName]=_bucketStats(allB, _monthsAgo(fEnd,bN)); }
+    function _bLine(nm, st){ return nm+": Trades "+st.trades+" | Net: "+fmtR(st.netR)+" | Net Pesos: "+(st.netPesos>=0?"+":"-")+fmtPesos2(st.netPesos)+" | PF: "+(isNum(st.pf)?st.pf.toFixed(4):"0.0000")+" | MaxDD: "+fmtPesos2(st.maxDDPesos)+" | Loose Longest: "+st.looseLongest; }
+    cbB.reportLine=(cbB.reportLine||"")+"\nMonths: "+monthsB.toFixed(1)+" months / "+yearsB.toFixed(2)+" years | Per-month avg: "+(perMonth>=0?"+":"-")+fmtPesos2(perMonth)+" | Per-year avg: "+(perYear>=0?"+":"-")+fmtPesos2(perYear)
+      +"\n"+_bLine("3M", cbB.buckets["3M"])+" | "+_bLine("6M", cbB.buckets["6M"])
+      +"\n"+_bLine("12M", cbB.buckets["12M"])+" | "+_bLine("36M", cbB.buckets["36M"]);
+  }
+  // PASSING: bilang lang ng unique na totoong combos (pagkatapos ng dedupe). Hindi na 27 na may basura.
+  var passing=0; for(var q2=0;q2<combos.length;q2++) if(combos[q2].pass) passing++;
+  var tfC=0; try{ tfC=tfBars(cin.filter(function(c){ return coinOf(c)===coins[0]; }),tf).length; }catch(e){ tfC=0; }
+  var top10=combos.filter(function(c){ return (c.Trades||0)>=50; }).slice().sort(function(a,b){ return (isNum(b.equityEnd)?b.equityEnd:0)-(isNum(a.equityEnd)?a.equityEnd:0); }).slice(0,10).map(function(c){ return {combo:c.combo,sl:c.sl,tp:c.tp,trail:c.trail,pass:c.pass,ruin:c.ruin,startFund:c.startFund,endFund:c.equityEnd,pnlPesos:c.pnlPesos,maxDDPesos:c.maxDDPesos,maxDDPct:c.maxDDPct,longestLosing:c.longestLosing,currentLooseStrike:c.currentLooseStrike,longestWinStrike:c.longestWinStrike,countStrike5:c.countStrike5,countStrike10:c.countStrike10,months:c.months,years:c.years,perMonthAvgPesos:c.perMonthAvgPesos,perYearAvgPesos:c.perYearAvgPesos,buckets:c.buckets,reportLine:c.reportLine}; });
+  return {pass:passing>0,errors:errors,logs:logs,combos:combos,top10:top10,candles:cin.length,candles_m30:tfC,candles_tf:tfC,passing:passing,atrPeriod:aP,finalOff:false,signals:nSig,signal:sName,trend:tName,session:ssName,timeframe:s.timeframe,lookback:look};
+}
+if(typeof window!=="undefined"){ window.DJTECH_HUNT={runHunt:runHunt,fetchCandles:fetchCandles,saveHuntLogs:saveHuntLogs}; }
+if(typeof module!=="undefined"&&module.exports){ module.exports={runHunt:runHunt,fetchCandles:fetchCandles,saveHuntLogs:saveHuntLogs}; }
+})();
+// ============================================================
+// END FILE [9/10]: Hunt.js
+// ============================================================
+
+// ============================================================
+// START FILE [10/10]: Live.html
+// ============================================================
+<!DOCTYPE html>
+<!-- BATCH 1 FILE 9 — Live.html -->
+<!-- Path LOCKED: C:\xampp\htdocs\djtech\newbuilder\Live.html -->
+<!-- Directory LOCKED Option B: Js / PHP / SQL / Strategy / Tools (case-sensitive) -->
+<!-- UI lang para sa Live / forward test. READ-ONLY. Walang compute, walang loop. -->
+<!-- BAWAL mag-trade ng totoo, BAWAL mag-order, BAWAL mag-connect sa exchange. Display lang. -->
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Live — Strategy 1 v1 — READ ONLY</title>
+<style>body{font-family:system-ui,Arial,sans-serif;margin:16px;max-width:900px}button{margin:4px;padding:8px 12px;cursor:pointer}pre{white-space:pre-wrap;background:#f4f4f4;padding:12px;border:1px solid #ddd;max-height:420px;overflow:auto}.warn{background:#fff3cd;border:1px solid #ffc107;padding:10px}</style>
+<script src="Js/Config.js"></script>
+<script src="Js/Core.js"></script>
+<script src="Js/Pre.js"></script>
+</head><body>
+<h1>Live — Strategy 1 v1</h1>
+<div class="warn"><b>READ-ONLY.</b> Display lang ng signal / last candle / PrevDay levels. Walang real trade, walang order, walang exchange connection.</div>
+<p>Coin: <select id="coinSel"><option>BTC</option><option>ETH</option><option>SOL</option><option>XRP</option><option>BNB</option></select>
+<button id="btnRefresh">REFRESH LIVE DISPLAY</button>
+<a href="Newbuilder.html">Back to Newbuilder</a> | <a href="Index.html">Menu</a></p>
+<h2>Last Candle + PrevDay Levels</h2><pre id="liveOut">Standby. Pindutin REFRESH LIVE DISPLAY.</pre>
+<h2>Signal Check (Core.runOne, last 2 days, display lang)</h2><pre id="signalOut">Wala pa.</pre>
+<h2>Status</h2><pre id="status">Standby.</pre>
+<script>
+(function(){
+'use strict';
+function el(id){return document.getElementById(id);}
+function show(id,t){el(id).textContent=t;}
+// Strategy 1 v1 LOCKED params, inline — walang ibang fetch, candles lang ang ni-fetch.
+// Combo dito ay display default lang (Top combo galing sa Newbuilder, hindi dito dini-determine).
+var STRATEGY={name:'Strategy1-v1',coins:['BTC','ETH','SOL','XRP','BNB'],coin:'BTC',combo:{sl:2.5,tp:2,trail:1},periods:{BUILD:{start:'2022-01-01',end:'2024-12-31'},VALIDATE:{start:'2025-01-01',end:'2025-06-30'},ROBUSTNESS:{start:'2025-07-01',end:'2026-03-31'},FINAL:{start:'2026-04-01',end:'2026-11-30'}}};
+async function refresh(){
+  try{
+    show('status','REFRESH running...');
+    var coin=el('coinSel').value;
+    var now=Date.now();
+    var fromMs=now-2*24*60*60*1000;
+    var toMs=now;
+    // Fetch LOCKED: PHP/candles.php?action=candles lang. Walang ibang fetch.
+    var u='PHP/candles.php?action=candles&coin='+encodeURIComponent(coin)+'&from_ms='+encodeURIComponent(fromMs)+'&to_ms='+encodeURIComponent(toMs);
+    var r=await fetch(u);
+    if(!r.ok)throw new Error('candles fetch failed '+r.status);
+    var j=await r.json();
+    var arr=(j.data&&j.data[coin])?j.data[coin]:(Array.isArray(j.data)?j.data:(j.candles||[]));
+    if(!Array.isArray(arr))arr=[];
+    arr.sort(function(a,b){return a.t-b.t;});
+    if(arr.length===0){show('liveOut','Walang candles na bumalik.');show('signalOut','Wala pa.');show('status','REFRESH DONE — 0 candles.');return;}
+    var last=arr[arr.length-1];
+    // PrevDay levels — display lang: PrevDay = UTC day bago yung last candle day.
+    var lastDay=new Date(last.t);lastDay.setUTCHours(0,0,0,0);
+    var prevDayStart=lastDay.getTime()-24*60*60*1000;
+    var prevDayEnd=lastDay.getTime()-1;
+    var prev=arr.filter(function(c){return c.t>=prevDayStart&&c.t<=prevDayEnd;});
+    var prevHigh=null,prevLow=null;
+    if(prev.length>0){prevHigh=Math.max.apply(null,prev.map(function(c){return c.h;}));prevLow=Math.min.apply(null,prev.map(function(c){return c.l;}));}
+    show('liveOut',JSON.stringify({coin:coin,lastCandle:{t:last.t,utc:new Date(last.t).toISOString(),o:last.o,h:last.h,l:last.l,c:last.c,v:last.v},prevDay:{start:new Date(prevDayStart).toISOString(),end:new Date(prevDayEnd).toISOString(),bars:prev.length,high:prevHigh,low:prevLow},note:'READ-ONLY display lang. Walang trade, walang order.'},null,2));
+    // Signal check — tawag lang sa ni-PASS na Pre.preCheck + Core.runOne. Walang compute dito, walang Hunt.
+    var strat=Object.assign({},STRATEGY,{coin:coin});
+    var pre=window.DJTECH_PRE.preCheck({config:window.DJTECH_CONFIG||{},strategy:strat,candles:arr});
+    if(!pre.pass){show('signalOut','PRE FAIL:\n'+JSON.stringify(pre,null,2));show('status','REFRESH DONE — PRE FAIL.');return;}
+    var res=window.DJTECH_CORE.runOne(arr,strat,window.DJTECH_CONFIG||{});
+    // Display lang: summary + last trade kung meron, walang full trade list, walang order.
+    var lastTrade=(res.tradeList&&res.tradeList.length>0)?res.tradeList[res.tradeList.length-1]:null;
+    show('signalOut',JSON.stringify({coin:coin,pre:'PASS',tradesLast2Days:res.trades,netR:res.netR,pf:res.pf,lastTrade:lastTrade,note:'READ-ONLY. Ito ay signal display lang, hindi order.'},null,2));
+    show('status','REFRESH DONE. Coin '+coin+'.');
+  }catch(e){show('status','REFRESH ERROR: '+e.message);}
+}
+el('btnRefresh').onclick=function(){refresh();};
+})();
+</script>
+</body></html>
+// ============================================================
+// END FILE [10/10]: Live.html
+// ============================================================
